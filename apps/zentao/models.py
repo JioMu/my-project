@@ -90,6 +90,11 @@ class ZentaoProductMapping(models.Model):
     )
     zentao_product_name = models.CharField(max_length=100, verbose_name='禅道产品名称')
     zentao_product_id = models.CharField(max_length=30, blank=True, default='', verbose_name='禅道产品ID')
+    defect_vector_enabled = models.BooleanField(
+        default=False,
+        verbose_name='启用画布缺陷注入',
+        help_text='开启后，该项目画布生成测试点时会召回本项目历史禅道缺陷并注入 prompt（灰度开关）',
+    )
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新时间')
 

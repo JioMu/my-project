@@ -81,12 +81,13 @@ jobs:
           $scope = "${{ github.event.inputs.scope }}"
           if ([string]::IsNullOrWhiteSpace($scope)) { $scope = 'auto' }
           Write-Host "部署范围：$scope"
+          # CI 无法交互确认：显式 -Force 跳过「运行中任务」确认（脚本仍会把被中断的任务打印出来）
           switch ($scope) {
-            'backend'  { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly }
-            'frontend' { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -FrontendOnly }
-            'all'      { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -All }
-            'hotpatch' { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -HotPatch }
-            default    { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -ChangedFilesFile changed.txt }
+            'backend'  { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -Force }
+            'frontend' { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -FrontendOnly -Force }
+            'all'      { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -All -Force }
+            'hotpatch' { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -HotPatch -Force }
+            default    { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -ChangedFilesFile changed.txt -Force }
           }
           if ($LASTEXITCODE -ne 0) { throw "部署脚本失败，退出码 $LASTEXITCODE" }
 

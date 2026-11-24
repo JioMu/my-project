@@ -4367,7 +4367,9 @@ def generate_requirement_doc(request):
             try:
                 from apps.projects.models import Project
                 project_obj = Project.objects.get(id=int(project_id))
-                knowledge_section = AIModelService.build_knowledge_context_from_project(project_obj)
+                # 同样加预算：Mini2 这类项目知识库全量 20 万+ 字符，整份塞进生成 prompt 会超模型上下文
+                knowledge_section = AIModelService.build_knowledge_context_from_project(
+                    project_obj, max_chars=60000)
                 if knowledge_section:
                     logger.info(f'需求文档生成 - 已加载项目{project_id}知识库上下文 ({len(knowledge_section)}字符)')
             except Exception as e:
@@ -4630,8 +4632,9 @@ def generate_knowledge_base(request):
             return Response({'error': '未找到可用的AI模型配置，请先在设置中启用 Writer 或 Vision 模型'},
                           status=status.HTTP_400_BAD_REQUEST)
 
-        # 收集现有知识库内容作为参考
-        kb_context = AIModelService.build_knowledge_context_from_project(project)
+        # 收集现有知识库内容作为参考（按预算截断：Mini2 这类项目全量 20 万+ 字符，
+        # 整份塞进生成 prompt 会直接超模型上下文；文件清单 file_inventory 已单独提供）
+        kb_context = AIModelService.build_knowledge_context_from_project(project, max_chars=60000)
         # 提前解析知识库路径（用于文件清单 + 后续写入）
         kb_path = AIModelService._resolve_knowledge_path(project) if project.knowledge_base_path else ''
         # 如果配置了路径但目录不存在，自动创建

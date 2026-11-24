@@ -160,8 +160,61 @@ class AIModelService:
             return ''
 
     @staticmethod
-    def build_knowledge_context_from_project(project, query_text=None, max_chunks=None, version_id=None) -> str:
+    def _trim_kb_text(text: str, max_chars: int, note: str = '') -> str:
+        """把知识库文本按**行边界**截断到 max_chars，避免把一条知识切成两半。
+
+        为什么必须有这道闸（2026-11-24）：知识库是按业务模块组织的长文档，
+        命中子目录时是"整目录 + 整文件全文"读取，而墨刀线又在
+        「画布 × 模块 × 批次」的多重循环里反复调 _kb_suffix()，
+        没有任何字符预算 → 同一份数万字知识库被重复注入到每一个请求里。
+        截断只丢尾部：文件库的头部是目录顺序（总览在前），RAG 结果的头部是相似度降序。
+        """
+        if not text or not max_chars or max_chars <= 0:
+            return text
+        if len(text) <= max_chars:
+            return text
+        cut = text.rfind('\n', 0, max_chars)
+        if cut < max_chars * 0.6:          # 找不到合适换行就硬截，避免只留下几行
+            cut = max_chars
+        tail = note or f'\n\n（知识库内容过长，已按 {max_chars} 字符预算截断，其余内容未注入）'
+        return text[:cut].rstrip() + tail
+
+    @classmethod
+    def _finish_kb_context(cls, parts, max_chars, query_text='') -> str:
+        """统一出口：按 parts 顺序分配预算 → 追加「影响分析引导」。
+
+        为什么要"按 parts 分配"而不是最后整体截一次：文件库已经按自己的子预算选好段，
+        RAG 命中的 chunk 可能很长（一条知识就是整篇文档），整体截会把它从中间切断，
+        既丢信息又浪费——按顺序扣减额度能让每部分都拿到"够用且成段"的内容。
+        引导段必须在截断**之后**追加，否则长知识库会把这段指引挤掉。
+        """
+        parts = [p for p in (parts or []) if p]
+        if not parts:
+            return ''
+        if max_chars and max_chars > 0:
+            budget, kept = max_chars, []
+            for p in parts:
+                if budget <= 0:
+                    break
+                if len(p) <= budget:
+                    kept.append(p)
+                    budget -= len(p)
+                else:
+                    kept.append(cls._trim_kb_text(p, budget))
+                    budget = 0
+            body = '\n\n'.join(x for x in kept if x)
+        else:
+            body = '\n\n'.join(parts)
+        return cls._append_impact_analysis_guide(body, query_text or '')
+
+    @staticmethod
+    def build_knowledge_context_from_project(project, query_text=None, max_chunks=None, version_id=None,
+                                            max_chars=0) -> str:
         """基于项目对象构造知识库上下文（不依赖 task），用于知识库生成前的参考。
+
+        max_chars: 返回文本的字符预算（0=不限制，保持旧行为）。
+        墨刀线各阶段显式传预算（见 modao_workflow.KB_SUFFIX_MAX_CHARS）；
+        需求文档生成 / 知识库沉淀这类一次性调用不传，行为完全不变。
 
         合并两个来源：
           ① 文件系统 Markdown 知识库（项目知识库目录下的 .md）
@@ -173,6 +226,8 @@ class AIModelService:
         max_chunks: 限制检索 top-K 数量，默认 8。较小值（如 3）可减少 prompt 大小。
         """
         top_k = max_chunks if max_chunks else 8
+        # 文件库最多占一半预算，剩下留给 RAG 命中条目（两边都在最终出口统一再截一次）
+        file_budget = max(1500, max_chars // 2) if max_chars and max_chars > 0 else 0
         # 方案 C：语义检索 DB 知识条目（文件系统 .md 按当前需求只读相关业务模块）
         if query_text:
             rag_ctx = AIModelService._rag_retrieve_kb(
@@ -184,11 +239,12 @@ class AIModelService:
                 if kb_path:
                     fs_ctx = AIModelService._read_knowledge_files(
                         kb_path, query_text=query_text, max_files=5, module_dir_match=True,
+                        max_chars=file_budget,
                     )
                     if fs_ctx:
                         parts.append(fs_ctx)
                 parts.append(rag_ctx)
-                return AIModelService._append_impact_analysis_guide('\n\n'.join(parts), query_text)
+                return AIModelService._finish_kb_context(parts, max_chars, query_text)
 
         parts = []
 
@@ -200,6 +256,7 @@ class AIModelService:
                 query_text=query_text or '',
                 max_files=5 if query_text else 0,
                 module_dir_match=True,
+                max_chars=file_budget,
             )
             if fs_ctx:
                 parts.append(fs_ctx)
@@ -235,9 +292,7 @@ class AIModelService:
         except Exception as e:
             logger.warning(f'获取数据库知识库失败: {e}')
 
-        if not parts:
-            return ''
-        return AIModelService._append_impact_analysis_guide('\n\n'.join(parts), query_text or '')
+        return AIModelService._finish_kb_context(parts, max_chars, query_text)
 
     @staticmethod
     def _append_impact_analysis_guide(ctx: str, query_text: str = '') -> str:
@@ -608,6 +663,172 @@ class AIModelService:
             return ''
         return os.path.abspath(path)
 
+    # 可选的模块索引文件名（放在知识库根目录）。没有它 → 一切照旧（目录名匹配 + 相关性取文件）；
+    # 有它就优先按「模块 → 目录/文件」精确取，解决"目录名和功能模块名对不上"导致的误命中。
+    KB_INDEX_FILENAME = '.kb-index.json'
+    _KB_INDEX_CACHE = {}
+
+    @classmethod
+    def _load_kb_index(cls, kb_path: str) -> dict:
+        """读取可选的模块索引，返回 {'modules': {...}, 'shared_files': [...]}；无索引返回 {}。
+
+        modules 结构：{"模块名": {"dirs": ["15_心情罐子"], "files": [], "keywords": ["心情罐子"]}}
+        shared_files：根目录下的跨模块文档（产品简介/业务规则等），命中任意模块时一并注入。
+
+        这是留给**录入侧**的元数据入口（2026-11-24）：知识库按业务模块建目录时，
+        目录名与墨刀拆出来的模块名常常不一致（如目录 07_邀请 vs 模块"邀请互动"），
+        靠字符串匹配只能碰运气。录入时维护一份索引即可精准定位，且**不写索引时行为不变**。
+
+        索引由 ``manage.py kb_build_index --project <id>`` 生成，也可手工补充
+        keywords / files。读取按 mtime 缓存，改完文件即时生效。
+        """
+        path = os.path.join(kb_path, cls.KB_INDEX_FILENAME)
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            return {}
+        cache_key = (path, mtime)
+        if cache_key in cls._KB_INDEX_CACHE:
+            return cls._KB_INDEX_CACHE[cache_key]
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+            modules = data.get('modules') if isinstance(data.get('modules'), dict) else {}
+            shared = data.get('shared_files') if isinstance(data.get('shared_files'), list) else []
+        except Exception as e:
+            logger.warning('[KB] 解析模块索引失败（忽略，回退目录名匹配）: %s', e)
+            modules, shared = {}, []
+        idx = {'modules': modules, 'shared_files': shared}
+        cls._KB_INDEX_CACHE[cache_key] = idx
+        return idx
+
+    @classmethod
+    def _index_selected_files(cls, kb_path: str, all_files, query_text: str):
+        """按索引挑出该模块的文件；索引缺失或无匹配模块时返回 []（调用方回退老策略）。"""
+        idx = cls._load_kb_index(kb_path)
+        modules = (idx or {}).get('modules') or {}
+        if not modules:
+            return []
+        q = (query_text or '').lower()
+        if not q:
+            return []
+        best_meta, best_score = None, 0
+        for mod_name, meta in modules.items():
+            if not isinstance(meta, dict):
+                continue
+            keys = [mod_name] + [str(k) for k in (meta.get('keywords') or []) if str(k).strip()]
+            score = sum(1 for k in keys if k.strip() and k.strip().lower() in q)
+            if score > best_score:
+                best_meta, best_score = meta, score
+        if not best_meta or best_score <= 0:
+            return []
+
+        def _rel(p):
+            return os.path.relpath(p, kb_path).replace('\\', '/').strip('/')
+
+        want_files = [_rel(x) if os.path.isabs(str(x)) else str(x).replace('\\', '/').strip('/')
+                      for x in (best_meta.get('files') or [])]
+        want_dirs = [str(x).replace('\\', '/').strip('/') for x in (best_meta.get('dirs') or [])]
+        shared = [str(x).replace('\\', '/').strip('/') for x in (idx.get('shared_files') or [])]
+
+        picked = []
+        for f in all_files:
+            rel = _rel(f['path'])
+            rel_dir = _rel(f['dir'])
+            if any(rel == x for x in want_files):
+                picked.append(f)
+            elif any(rel_dir == d or rel_dir.startswith(d + '/') for d in want_dirs):
+                picked.append(f)
+            elif rel in shared:
+                # 跨模块文档（产品简介/业务规则等）一并带上，由段落预算决定最终保留多少
+                picked.append(f)
+        return picked
+
+    @staticmethod
+    def _split_md_sections(text: str):
+        """把 markdown 按二级及以下标题切段；顶部无标题部分作为「概述」段。"""
+        out, cur_title, buf = [], '概述', []
+        for ln in (text or '').split('\n'):
+            if re.match(r'^#{2,4}\s+', ln):
+                if any(x.strip() for x in buf):
+                    out.append((cur_title, '\n'.join(buf).strip()))
+                cur_title = ln.lstrip('#').strip()
+                buf = [ln]
+            else:
+                buf.append(ln)
+        if any(x.strip() for x in buf):
+            out.append((cur_title, '\n'.join(buf).strip()))
+        return [x for x in out if x[1]]
+
+    @classmethod
+    def _render_kb_sections(cls, selected, query_text, max_chars):
+        """在预算内**按相关性挑段落**，代替「按顺序读到预算就停」。
+
+        为什么不能顺序截断（2026-11-24 实测）：生产知识库 Mini2 单个业务模块目录就有
+        2.7 万字符（心情罐子.md 16763 + 心情罐子小组件.md 10691），顺序截到 6000 会把
+        第二个文件整份丢掉 —— 丢的是「排在后面」，而不是「最不相关」。
+        这里改为：标题切段 → 用 query 里的模块名/功能词给每段打分 → 预算内取高分段落，
+        并限制单文件最多 8 段，避免一个超大文件吃掉全部预算。
+
+        返回 (渲染文本, 选中段数, 总段数)。
+        """
+        qwords = {w for w in re.findall(r'[\u4e00-\u9fff]{2,}|[A-Za-z_]{3,}', query_text or '')}
+        scored = []
+        for fi, f in enumerate(selected):
+            body = (f.get('content') or '').strip()
+            if body.startswith('# '):
+                body = body.split('\n', 1)[1].strip() if '\n' in body else ''
+            for si, (title, sec) in enumerate(cls._split_md_sections(body)):
+                low, tl = sec.lower(), (title or '').lower()
+                hits = sum(1 for w in qwords if w in low)
+                title_hits = sum(2 for w in qwords if w in tl)
+                base = 1 if si == 0 else 0     # 「概述」段常是功能清单，普适价值高
+                scored.append((hits + title_hits + base, -fi, -si, sec))
+        total = len(scored)
+        if not total:
+            return '', 0, 0
+        scored.sort(key=lambda x: x[:3], reverse=True)
+
+        picked, used, per_file = [], 0, {}
+
+        def _pick(limit_per_file):
+            """按分数取段；limit_per_file>0 时限制单文件段数（保证多文件均衡）。"""
+            nonlocal used
+            for score, nfi, nsi, sec in scored:
+                fi, si = -nfi, -nsi
+                if any(p[0] == fi and p[1] == si for p in picked):
+                    continue
+                cost = len(sec) + 24
+                if used + cost > max_chars:
+                    continue
+                if limit_per_file and per_file.get(fi, 0) >= limit_per_file:
+                    continue
+                picked.append((fi, si, sec))
+                used += cost
+                per_file[fi] = per_file.get(fi, 0) + 1
+
+        # 第一轮限制单文件 8 段（避免一个超大文件吃掉全部预算），
+        # 第二轮放开上限把剩余预算填满——否则文件数少时（如 2 个）预算只用一半。
+        _pick(8)
+        _pick(0)
+
+        if not picked:                     # 极端情况：单段就超预算 → 只给首段头部
+            fi = -scored[0][1]
+            sec = scored[0][3][:max(200, max_chars - 60)]
+            return '%s\n\n%s\n（以上为最相关段落，已截断）' % (
+                '## 【%s】' % selected[fi]['title'], sec), 1, total
+
+        picked.sort(key=lambda x: (x[0], x[1]))
+        parts, last_fi = [], None
+        for fi, si, sec in picked:
+            if fi != last_fi:
+                parts.append('## 【%s】' % selected[fi]['title'])
+                last_fi = fi
+            parts.append(sec)
+        return '\n\n'.join(parts), len(picked), total
+
     @staticmethod
     def _read_knowledge_files(
         kb_path: str,
@@ -615,6 +836,7 @@ class AIModelService:
         max_files: int = 0,
         module_dir_match: bool = True,
         max_dirs: int = 3,
+        max_chars: int = 0,
     ) -> str:
         """递归读取知识库目录下 .md 文件，拼接为上下文。
 
@@ -624,6 +846,9 @@ class AIModelService:
            最多读 max_dirs 个子目录。
         2. 未命中子目录但 query_text 非空且 max_files>0：按标题/内容相关性排序取 top max_files 个文件。
         3. 兜底：max_files=0（全量读取，旧行为）或都没有匹配时全读。
+
+        max_chars: 拼接字符预算（0=不限制）。策略 1 是"整目录整文件全读"，
+        没有预算时单个模块可能拿到数万字，再被阶段循环反复注入 → 必须设闸。
         """
         if not kb_path or not os.path.isdir(kb_path):
             return ''
@@ -663,9 +888,19 @@ class AIModelService:
                 dir_index.setdefault(f['dir'], []).append(f)
 
             selected = all_files
+            indexed = []
 
-            # 策略1：按需求关键词优先匹配子目录，整目录读取
+            # 策略0（最高优先级）：项目已录入模块索引 → 精确按索引取该模块的文件。
+            # 没有索引或索引里没有匹配模块时不产生 selected，自动回落到下面策略1/2。
             if module_dir_match and query_text:
+                indexed = AIModelService._index_selected_files(kb_path, all_files, query_text)
+                if indexed:
+                    selected = indexed
+                    logger.info('[KB] 命中模块索引：%d 个文件（query=%s）',
+                                len(indexed), query_text[:40])
+
+            # 策略1：按需求关键词优先匹配子目录（目录名与模块名对不上时的兼容路径）
+            if not indexed and module_dir_match and query_text:
                 query_words = set(re.findall(r'[\u4e00-\u9fff\w]+', query_text.lower()))
                 if query_words:
                     def dir_score(dir_path: str) -> int:
@@ -701,6 +936,18 @@ class AIModelService:
                     return sum(1 for w in query_words if w in text)
                 selected = sorted(all_files, key=score, reverse=True)[:max_files]
                 selected.sort(key=lambda f: (f['depth'], f['title']))  # 保持目录结构
+
+            if max_chars and max_chars > 0:
+                # 有预算 → 段落级相关性选择（不是"读到第 N 个字符就停"）
+                rendered, picked_n, total_n = AIModelService._render_kb_sections(
+                    selected, query_text or '', max_chars)
+                if rendered:
+                    lines.append(rendered)
+                    lines.append('')
+                if total_n > picked_n:
+                    lines.append(f'（知识库共 {total_n} 段，已按相关性选取 {picked_n} 段，'
+                                 f'其余 {total_n - picked_n} 段因 {max_chars} 字符预算未注入）')
+                return '\n'.join(lines) if len(lines) > 3 else ''
 
             for f in selected:
                 lines.append(f'## {f["title"]}')
@@ -806,11 +1053,23 @@ class AIModelService:
 
                     response.raise_for_status()
                     result = response.json()
-                    # 兼容推理模型（如 DeepSeek deepseek-v4-pro）：正文可能在 reasoning_content，content 为空
+                    # 兼容推理模型（如 DeepSeek deepseek-v4-pro）：正文可能在 reasoning_content，content 为空。
+                    # ⚠️ 2026-11-13 修正（proto=100 事故）：只有 finish_reason='stop'（正常收尾）才允许兜底。
+                    # finish_reason='length' 意味着思考与回答共用的 max_tokens 被思考吃满，content 必然被截断，
+                    # 此时把 reasoning_content 当正文会让上层拿到一段「没有答案的思考草稿」，
+                    # 表现为下游 YAML/JSON 解析失败（曾被误报成「YAML 引号非法」）。
                     try:
-                        _message = result['choices'][0].get('message') or {}
+                        _choice = result['choices'][0]
+                        _message = _choice.get('message') or {}
                         if not _message.get('content') and _message.get('reasoning_content'):
-                            _message['content'] = _message['reasoning_content']
+                            if _choice.get('finish_reason') == 'stop':
+                                _message['content'] = _message['reasoning_content']
+                            else:
+                                logger.warning(
+                                    "推理模型正文为空且 finish_reason=%s（思考已耗尽 max_tokens），"
+                                    "不使用 reasoning_content 兜底，交由调用方判定为截断",
+                                    _choice.get('finish_reason'),
+                                )
                     except Exception:
                         pass
                     logger.info(f"API调用成功，响应内容: {str(result)[:200]}...")

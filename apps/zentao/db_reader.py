@@ -375,6 +375,56 @@ class ZentaoReadOnlyDB:
         rows = self._query(sql, params)
         return [dict(zip(cols, r)) for r in rows]
 
+    def fetch_bugs_modified_since(
+        self,
+        product_ids: Optional[List[int]] = None,
+        since=None,
+        valid_only: bool = True,
+        exclude_types: Iterable[str] = DEFAULT_EXCLUDED_TYPES,
+    ) -> List[dict]:
+        """按「最后修改时间」增量拉取 Bug（供缺陷反馈入库的增量同步使用）。
+
+        ⚠️ 与 fetch_bugs 的 openedDate 口径不同：这里用修改时间水位，
+        禅道不同版本该列名有差异（lastEditedDate / lastmodified），
+        先探测再拼 SQL，都不存在时返回空列表并由调用方降级为全量。
+
+        since: datetime 或 'YYYY-MM-DD HH:MM:SS' 字符串；None = 全量。
+        """
+        cols = self._select_cols('bug', BUG_COLUMNS)
+        if 'id' not in cols:
+            raise ZentaoDBError(
+                f'{self.prefix}bug 表缺少可识别字段，无法读取', kind='schema',
+            )
+        mod_col = None
+        for cand in ('lastEditedDate', 'lastmodified', 'lastModified'):
+            if cand in self._existing_columns('bug'):
+                mod_col = cand
+                break
+        if not mod_col:
+            return []
+        where, params = self._build_bug_where(
+            cols,
+            product_ids=product_ids,
+            resolutions=None,
+            closed_only=valid_only,
+            exclude_types=exclude_types,
+        )
+        select_cols = list(cols)
+        if mod_col not in select_cols:
+            select_cols.append(mod_col)
+        sql = 'SELECT %s FROM %s' % (
+            ', '.join('`%s`' % c for c in select_cols), self.table('bug'),
+        )
+        clauses = list(where)
+        if since is not None:
+            clauses.append('`%s` >= %%s' % mod_col)
+            params = list(params) + [since]
+        if clauses:
+            sql += ' WHERE ' + ' AND '.join(clauses)
+        sql += ' ORDER BY id DESC LIMIT 5000'
+        rows = self._query(sql, params)
+        return [dict(zip(select_cols, r)) for r in rows]
+
     def count_funnel(
         self,
         product_ids: Optional[List[int]] = None,

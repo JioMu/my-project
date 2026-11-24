@@ -981,6 +981,9 @@ export default {
       canvasManageSaving: false,
       busy: false,
       terminating: false,
+      // 后端实时运行状态（提交前 GET /running/ 拉取）：{status, proto_running, running_pages, can_start}
+      // 本地 status 依赖 3 秒轮询，滞后窗口内连点会重复启动任务线程、重复消耗模型额度。
+      runningState: null,
       xmindExporting: false,
       xmindImporting: false,
       xmindPreviewVisible: false,
@@ -2584,8 +2587,11 @@ export default {
       }
     },
     async onReExtract(targetPageNames) {
-      if (this.isRunning || this.busy) return
+      if (this.busy) return
       if (!this.protoId) return this.onCreate()
+      // 读取也会覆盖画布文本/截图（双路融合还会调视觉模型），提交前同样先问后端
+      const guard = await this.checkRunningBeforeSubmit()
+      if (!guard.ok) return
       this.busy = true
       try {
         const urls = this.form.source_type === 'webshare'
@@ -2596,13 +2602,16 @@ export default {
         if (targetPageNames && targetPageNames.length) {
           payload.target_page_names = targetPageNames
         }
+        if (guard.forceRun) payload.force_run = true
         await request({ url: `${this.base()}/${this.protoId}/extract/`, method: 'post', data: payload })
         this.canvasConfirmed = false
         this.canvasActiveId = null
         this.startPoll()
       } catch (e) {
         this.busy = false
-        this.$message.error('重新读取失败：' + (e.response?.data?.detail || e.message))
+        const st = e.response?.status
+        this.$message.error((st === 409 ? '未启动：' : '重新读取失败：')
+          + (e.response?.data?.detail || e.message))
       }
     },
     onNew() {
@@ -2667,15 +2676,75 @@ export default {
         this.$message.error('创建失败：' + (e.response?.data?.detail || e.message))
       }
     },
+    // 提交前先问后端"现在有没有在跑"（GET /running/）。
+    // 为什么要问：isRunning 依赖 proto.status，而 status 靠 3 秒轮询回填，
+    // 加上画布级运行早期 status 还没切到 designing，存在滞后窗口；
+    // 用户在窗口内连点就会重复起线程（proto 100 里同一画布被 4 条线程并行跑）。
+    async fetchRunningState() {
+      try {
+        const res = await request({ url: `${this.base()}/${this.protoId}/running/`, method: 'get' })
+        const d = res.data || {}
+        this.runningState = d
+        // 顺带用后端权威状态纠正本地（不覆盖正在编辑的其它字段）
+        if (this.proto && d.status) this.proto.status = d.status
+        return d
+      } catch (e) {
+        return null   // 探测失败不阻塞提交，交给后端 409 兜底
+      }
+    },
+    fmtElapsed(sec) {
+      const s = Math.max(0, Number(sec) || 0)
+      if (s < 60) return `${Math.round(s)} 秒`
+      return `${Math.floor(s / 60)} 分 ${String(Math.round(s % 60)).padStart(2, '0')} 秒`
+    },
+    describeRunning(state) {
+      if (!state) return ''
+      if (state.proto_running) {
+        return `该任务正在运行中（${state.proto_running.action || '生成'}，已运行 ${this.fmtElapsed(state.proto_running.elapsed_sec)}）。`
+          + '重复提交会让同一任务并行跑多份，重复消耗模型额度。'
+      }
+      const pages = state.running_pages || []
+      if (pages.length) {
+        const names = pages.slice(0, 3).map(r => 'P' + r.page_id).join('、')
+        return `有 ${pages.length} 个画布正在生成中（${names}${pages.length > 3 ? '…' : ''}）。`
+          + '任务级运行会与它们重复处理同一批画布。'
+      }
+      return `该任务当前状态为「${this.statusLabel(state.status)}」，仍在运行中。`
+    },
+    /** 提交前统一拦截：返回 {ok, forceRun}；ok=false 表示已提示并放弃本次提交 */
+    async checkRunningBeforeSubmit() {
+      const state = await this.fetchRunningState()
+      if (state && state.can_start === false) {
+        try {
+          await this.$confirm(
+            this.describeRunning(state) + '若确认原线程已中断（如容器重启），可强制启动。',
+            '任务正在运行',
+            { type: 'warning', confirmButtonText: '强制启动', cancelButtonText: '知道了' }
+          )
+          return { ok: true, forceRun: true }
+        } catch (e) {
+          return { ok: false, forceRun: false }
+        }
+      }
+      return { ok: true, forceRun: false }
+    },
     async runStage(action, extra = {}) {
-      if (this.isRunning || this.busy) return
+      if (this.busy) return
+      const guard = await this.checkRunningBeforeSubmit()
+      if (!guard.ok) return
       this.busy = true
       try {
-        await request({ url: `${this.base()}/${this.protoId}/${action}/`, method: 'post', data: { ...this.form, ...extra } })
+        await request({
+          url: `${this.base()}/${this.protoId}/${action}/`,
+          method: 'post',
+          data: { ...this.form, ...extra, ...(guard.forceRun ? { force_run: true } : {}) },
+        })
         this.startPoll()
       } catch (e) {
         this.busy = false
-        this.$message.error('启动失败：' + (e.response?.data?.detail || e.message))
+        const st = e.response?.status
+        this.$message.error((st === 409 ? '未启动：' : '启动失败：')
+          + (e.response?.data?.detail || e.message))
       }
     },
     // 启动结构化前先落库当前画布勾选：勾选后不点「保存校验结果」直接点结构化时，
@@ -2854,20 +2923,26 @@ export default {
           '请确认：所有位置、交互和需求疑问均已由人工给出结论，且当前合并测试点可用于生成最终测试用例。确认后系统会记录批准人和当前内容指纹；后续编辑会使本次批准失效。',
           '人工批准生成最终测试用例', { type: 'warning', confirmButtonText: '确认并批准生成' })
       } catch (e) { return }
+      // 先问后端是否在跑：若批准记录写完后才被 409 拦下，用户会以为"已经批了却没动"
+      const guard = await this.checkRunningBeforeSubmit()
+      if (!guard.ok) return
       this.busy = true
       try {
         await request({
           url: `${this.base()}/${this.protoId}/approve-case-generation/`, method: 'post', data: {},
         })
         await request({
-          url: `${this.base()}/${this.protoId}/generate-cases/`, method: 'post', data: this.form,
+          url: `${this.base()}/${this.protoId}/generate-cases/`, method: 'post',
+          data: { ...this.form, ...(guard.forceRun ? { force_run: true } : {}) },
         })
         this.startPoll()
       } catch (e) {
         this.busy = false
+        const st = e.response?.status
         const data = e.response?.data || {}
         const reasons = data.generation_gate?.reasons || []
-        this.$message.error(data.detail || reasons.join('；') || e.message)
+        this.$message.error((st === 409 ? '未启动：' : '')
+          + (data.detail || reasons.join('；') || e.message))
         await this.refresh()
       }
     },

@@ -9,6 +9,10 @@
     · 前端改动     -> docker build 前端镜像（Dockerfile.frontend 内部 npm ci + npm run build）并替换容器
     · 依赖变更     -> 必须重建“基础镜像”（apt/pip/playwright，30~100 分钟），本脚本只提示不自动执行
 
+  部署前会检查是否有「运行中的需求分析/测试点/用例任务」：这些任务跑在后端容器的
+  Python 线程里（没有 Celery worker），容器 Recreate 会立即中断它们。交互模式需输入
+  YES 确认；CI（$env:CI）或加 -Force 则只警告不阻塞；-SkipRunningCheck 完全跳过检查。
+
   两个目录概念（CI 场景必需，否则会建出第二套容器/卷）：
     · 代码目录  = 本脚本所在仓库根目录（CI 中是 runner 的 checkout，内容等于本次提交）
     · 编排目录  = 生产 docker-compose.yml/.env 所在目录（默认 C:\TestHub）
@@ -25,6 +29,8 @@
   .\scripts\deploy_prod.ps1 -ChangedFilesFile changed.txt
 .EXAMPLE
   .\scripts\deploy_prod.ps1 -All -DryRun
+.EXAMPLE
+  .\scripts\deploy_prod.ps1 -BackendOnly -Force        # 明知有任务在跑也要发布
 #>
 [CmdletBinding()]
 param(
@@ -37,6 +43,10 @@ param(
     # 因为 /app 不是 bind mount。默认走镜像重建（约 30 秒且持久）。
     [switch]$HotPatch,
     [switch]$DryRun,
+    # 部署前若检测到运行中的需求分析/测试点/用例任务：交互模式会要求输入 YES 确认。
+    # -Force 跳过确认（CI 用），-SkipRunningCheck 完全不检查（后端本来就没起来时用）。
+    [switch]$Force,
+    [switch]$SkipRunningCheck,
     [int]$HealthTimeoutSec = 180,
     # /api/schema/ 会加载全部 ViewSet；某个 filterset_fields 写错就会 500。置此开关可跳过。
     [switch]$SkipSchemaCheck,
@@ -68,6 +78,37 @@ function Write-Step([string]$msg) {
 
 function Write-Warn([string]$msg) {
     Write-Host "!!! $msg" -ForegroundColor Yellow
+}
+
+function Get-InFlightTasks {
+    # 列出仍在中途的需求分析任务（extracting/structuring/designing/clarifying）。
+    # 这些任务跑在后端容器的 Python 线程里（平台没有 Celery worker），
+    # 而镜像重建走 compose Recreate：容器一换，线程立即消失，任务永久卡在中间状态。
+    $py = @'
+import django, os
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'backend.settings')
+django.setup()
+from apps.requirement_analysis.models import ModaoPrototype as M
+qs = M.objects.filter(status__in=['extracting', 'structuring', 'designing', 'clarifying']).order_by('id')
+for p in qs:
+    total = p.pages.count()
+    done = sum(1 for pg in p.pages.all() if pg.page_summary)
+    print('id=%s status=%s stage=%s pages=%s/%s structured=%s %s' % (
+        p.id, p.status, p.current_stage, done, total, done, (p.title or '')[:24]))
+'@
+    # ⚠️ 脚本顶部是 $ErrorActionPreference='Stop'。python 启动时 requests 会往 stderr 打
+    # RequestsDependencyWarning，一旦被当成错误记录就会命中 catch → 静默返回空，
+    # 守卫等于失效（2026-11-16 首次自测就踩到了）。所以这里临时降级 EAP，
+    # 并用 PYTHONWARNINGS=ignore 从源头消掉该警告，只按 'id=' 前缀过滤真实输出。
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & docker exec -e PYTHONWARNINGS=ignore $BackendContainer python -c $py 2>&1
+        if ($LASTEXITCODE -ne 0) { return @() }
+        return @($out | ForEach-Object { "$_" } | Where-Object { $_ -match '^id=' })
+    }
+    catch { return @() }
+    finally { $ErrorActionPreference = $prevEap }
 }
 
 function Wait-Http([string]$url, [int[]]$expected, [int]$timeoutSec, [string]$label) {
@@ -177,6 +218,65 @@ if (-not ($needBackend -or $needFrontend)) {
 if ($DryRun) {
     Write-Warn 'DryRun：以上动作未真正执行'
     exit 0
+}
+
+# ---------- 1.5 运行中任务保护 ----------
+# 2026-11-16 事故：任务 101 的结构化跑到第 13/16 个画布时被一次 -BackendOnly 部署打断，
+# 容器 Recreate 直接杀掉线程，任务卡在 structuring、剩余画布没有摘要。
+# 这里在真正动手前先查一次，交互模式要求显式确认，避免「悄悄中断别人正在跑的任务」。
+if ($needBackend -and -not $SkipRunningCheck) {
+    $inFlight = @(Get-InFlightTasks)
+    if ($inFlight.Count -gt 0) {
+        Write-Warn "检测到 $($inFlight.Count) 个尚未结束的任务（部署会立即中断它们）："
+        foreach ($t in $inFlight) { Write-Host "        $t" -ForegroundColor Yellow }
+        Write-Warn '后端是 Recreate 而非 restart：容器一换，容器内的任务线程就直接消失，只能人工续跑'
+        if ($Force -or $env:CI) {
+            Write-Warn '已指定 -Force 或处于 CI 环境，继续部署'
+        }
+        elseif ([Environment]::UserInteractive -eq $false) {
+            throw '存在运行中任务且处于非交互环境；确认可中断请加 -Force'
+        }
+        else {
+            $answer = Read-Host '    输入 YES 继续部署，其它任意输入取消'
+            if ($answer -ne 'YES') {
+                Write-Host '已取消部署（未做任何改动）' -ForegroundColor Yellow
+                exit 1
+            }
+        }
+    }
+}
+
+# ---------- 1.6 Redis（墨刀任务锁依赖，2026-11-24）----------
+# apps/requirement_analysis/modao_runlock.py 把画布级/任务级运行锁与任务级写锁放到 Redis：
+# 多 worker/多副本下「同一画布只能一条线程」和「无锁 = 线程已死」才成立。
+# Redis 不可用时后端会自动降级为进程内锁（不报错），所以这里缺了不会挂，只会静默失去跨进程保护。
+# ⚠️ `compose up -d backend` 只替换 backend，不会创建编排里新增的 redis 服务，必须显式补齐。
+if ($needBackend) {
+    $services = @()
+    $runningServices = @()
+    $eap = $ErrorActionPreference
+    # native 命令的 stderr 在 EAP=Stop 下会变成终止错误（见脚本顶部说明），这里临时降级
+    $ErrorActionPreference = 'Continue'
+    try {
+        $services = @(docker compose -f $composeFile -p $ComposeProject config --services 2>$null)
+        $runningServices = @(docker compose -f $composeFile -p $ComposeProject ps --services --filter status=running 2>$null)
+    }
+    catch {
+        Write-Warn "读取编排服务列表失败（跳过 Redis 检查）：$($_.Exception.Message)"
+    }
+    finally {
+        $ErrorActionPreference = $eap
+    }
+    if (($services -contains 'redis') -and -not ($runningServices -contains 'redis')) {
+        Write-Step 'Redis 容器未运行，按编排创建（墨刀任务锁依赖；缺失会降级为进程内锁）'
+        $ErrorActionPreference = 'Continue'
+        docker compose -f $composeFile -p $ComposeProject up -d redis
+        $redisExit = $LASTEXITCODE
+        $ErrorActionPreference = $eap
+        if ($redisExit -ne 0) {
+            Write-Warn 'Redis 启动失败：后端仍可运行，但任务锁会回落进程内实现（多 worker 下不互斥）'
+        }
+    }
 }
 
 # ---------- 2. 后端 ----------

@@ -95,6 +95,9 @@
                   <el-button size="small" type="primary" plain @click="openKbGenerator">
                     🤖 AI 生成
                   </el-button>
+                  <el-button size="small" plain title="告诉 AI 哪个模块对应哪些文档" @click="openKbIndex">
+                    🧩 模块索引
+                  </el-button>
                   <span class="kb-fs-tree-count">{{ flatFileCount }} 个文件</span>
                   <el-button size="small" :icon="Plus" circle title="新建文件" @click="showNewFileDialog = true" />
                 </div>
@@ -297,6 +300,106 @@
     </el-dialog>
 
     <!-- AI 生成知识库弹窗 -->
+    <!-- 🧩 知识库模块索引（供墨刀需求分析按模块精准注入） -->
+    <el-dialog v-model="showKbIndex" title="🧩 知识库模块索引" width="880px" destroy-on-close :close-on-click-modal="false">
+      <el-alert type="info" :closable="false" show-icon style="margin-bottom:14px">
+        <template #title>
+          用来告诉 AI「哪个功能模块对应哪些知识文档」。不填也能用（按目录名猜），
+          但目录名与模块名对不上时容易取错文档，例如目录叫
+          <code>07_邀请</code>、墨刀拆出来的模块叫「邀请互动」。
+        </template>
+      </el-alert>
+
+      <div class="kb-index-status">
+        <el-tag :type="kbIndex.exists ? 'success' : 'info'" size="small" effect="dark">
+          {{ kbIndex.exists ? '索引已启用' : '未启用（当前按目录名匹配）' }}
+        </el-tag>
+        <span class="kb-index-meta">{{ kbIndex.modules }} 个模块 · {{ kbIndex.shared_files }} 个共享文件</span>
+        <span v-if="kbIndex.generated_at" class="kb-index-meta">生成于 {{ kbIndex.generated_at }}</span>
+        <span class="kb-index-path" :title="kbIndex.index_path">{{ kbIndex.index_path }}</span>
+      </div>
+
+      <div class="kb-index-actions">
+        <el-input
+          v-model="kbIndexModules"
+          size="small"
+          clearable
+          style="flex:1"
+          placeholder="可选：产品功能模块名，逗号分隔（如 邀请互动,状态记录,心情罐子）"
+        />
+        <el-button size="small" type="primary" :loading="kbIndexBuilding" @click="buildKbIndex(false)">扫描生成</el-button>
+        <el-button size="small" :loading="kbIndexBuilding" @click="buildKbIndex(true)">仅预览</el-button>
+      </div>
+      <p class="kb-index-hint">
+        扫描按一级目录生成模块；填了模块名会把目录自动对齐成这些名字。手工改过的关键字/文件会保留。
+      </p>
+
+      <el-collapse v-model="kbIndexHelpOpen" class="kb-index-help">
+        <el-collapse-item name="help">
+          <template #title>
+            <span class="kb-index-help-title">📖 使用说明（3 分钟看懂，含常见场景）</span>
+          </template>
+          <div class="kb-index-help-body">
+            <h4>1. 它解决什么问题</h4>
+            <p>
+              AI 生成测试点/用例时，会把知识库里「与当前功能模块相关」的文档片段注入提示词。
+              没有索引时只能拿模块名去猜目录名，猜不中就会退化成「按内容相关性取前 5 个文件」——
+              既可能取到别的模块，也会塞进大量无关内容。
+            </p>
+
+            <h4>2. 生效顺序（不填索引就是旧行为）</h4>
+            <ol>
+              <li><b>索引命中</b>：模块名或 <code>keywords</code> 出现在请求里 → 只读该模块的文档；</li>
+              <li>没命中 → 按<b>目录名</b>匹配（旧逻辑）；</li>
+              <li>再没有 → 按<b>内容相关性</b>取前若干文件（旧逻辑）。</li>
+            </ol>
+
+            <h4>3. 字段怎么写</h4>
+            <ul>
+              <li><code>dirs</code>：相对知识库根目录的<b>目录</b>，其下所有 .md 都算这个模块；</li>
+              <li><code>files</code>：精确到<b>文件</b>，只在"只要这几篇"时写（优先于 dirs）；</li>
+              <li><code>keywords</code>：命中词。模块名或该模块功能点里出现任意一个就算命中，建议把产品里的各种叫法都写进去；</li>
+              <li><code>shared_files</code>：根目录里的跨模块文档（产品简介、业务规则等），命中任意模块时都会带上。</li>
+            </ul>
+
+            <h4>4. 常见场景</h4>
+            <p>
+              <b>目录名和模块名对不上</b>（<code>07_邀请</code> vs 「邀请互动」）：点「扫描生成」时在上方输入框填上模块名，
+              会自动把目录对齐过去；差异太大对不上（如 <code>07_邀请</code> vs 「拉新活动」）时，手工在
+              <code>keywords</code> 里补 <code>"拉新"</code> 即可。
+            </p>
+            <p><b>新增了模块目录</b>：再点一次「扫描生成」，已手工改过的配置不会被覆盖。</p>
+            <p><b>一个模块的文档散在多个目录</b>：在 <code>dirs</code> 里并列写多个，或改用 <code>files</code> 精确指定。</p>
+
+            <h4>5. 注意事项</h4>
+            <ul>
+              <li>路径都相对知识库根目录、用 <code>/</code> 分隔，不要写绝对路径；</li>
+              <li>索引保存在知识库目录下的 <code>.kb-index.json</code>，会随目录一起备份/迁移；</li>
+              <li>注入还有字符预算：命中后不会把整个模块文档全塞进去，只取最相关的段落。</li>
+            </ul>
+
+            <h4>6. 不想用了怎么办</h4>
+            <p>把 <code>modules</code> 清空为空对象 <code>{}</code> 并保存，即回到「按目录名匹配」的旧行为。</p>
+          </div>
+        </el-collapse-item>
+      </el-collapse>
+
+      <el-input
+        v-model="kbIndexJson"
+        type="textarea"
+        :rows="16"
+        class="kb-index-json"
+        spellcheck="false"
+        placeholder='{"modules": {},"shared_files": []}'
+      />
+      <p v-if="kbIndexError" class="kb-index-error">{{ kbIndexError }}</p>
+
+      <template #footer>
+        <el-button @click="showKbIndex = false">关闭</el-button>
+        <el-button type="primary" :loading="kbIndexSaving" @click="saveKbIndex">保存编辑</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="showKbGenerator" title="🤖 AI 生成知识库" width="800px" destroy-on-close :close-on-click-modal="false">
       <div class="kb-generator-body">
         <el-alert
@@ -974,6 +1077,89 @@ const focusImageInput = () => {
   imageInputRef.value?.click()
 }
 
+// ============================================================
+// 知识库模块索引（供墨刀需求分析按「功能模块 → 文档」精准注入）
+// ============================================================
+const showKbIndex = ref(false)
+const kbIndex = ref({ exists: false, modules: 0, shared_files: 0, index_path: '' })
+const kbIndexJson = ref('')
+const kbIndexModules = ref('')
+const kbIndexBuilding = ref(false)
+const kbIndexSaving = ref(false)
+const kbIndexError = ref('')
+const kbIndexHelpOpen = ref(['help'])
+
+const applyKbIndex = (data) => {
+  const d = data || {}
+  kbIndex.value = d
+  const idx = d.index || {}
+  kbIndexJson.value = JSON.stringify(
+    (idx && Object.keys(idx).length) ? idx : { modules: {}, shared_files: [] },
+    null,
+    2,
+  )
+}
+
+const fetchKbIndex = async () => {
+  kbIndexError.value = ''
+  try {
+    const res = await api.get(`/projects/${route.params.id}/knowledge/fs/module-index/`)
+    applyKbIndex(res.data)
+  } catch (e) {
+    kbIndexError.value = e.response?.data?.error || '读取索引失败'
+  }
+}
+
+const openKbIndex = async () => {
+  kbIndexModules.value = ''
+  kbIndexError.value = ''
+  showKbIndex.value = true
+  await fetchKbIndex()
+}
+
+const buildKbIndex = async (dryRun) => {
+  kbIndexBuilding.value = true
+  kbIndexError.value = ''
+  try {
+    const res = await api.post(`/projects/${route.params.id}/knowledge/fs/module-index/`, {
+      action: 'build',
+      modules: kbIndexModules.value,
+      dry_run: dryRun,
+    })
+    applyKbIndex(res.data)
+    ElMessage.success(res.data?.message || (dryRun ? '预览已生成' : '索引已更新'))
+    if (!dryRun) fetchFsTree()
+  } catch (e) {
+    kbIndexError.value = e.response?.data?.error || '生成失败'
+  } finally {
+    kbIndexBuilding.value = false
+  }
+}
+
+const saveKbIndex = async () => {
+  let parsed
+  try {
+    parsed = JSON.parse(kbIndexJson.value)
+  } catch (e) {
+    kbIndexError.value = `JSON 格式错误：${e.message}`
+    return
+  }
+  kbIndexSaving.value = true
+  kbIndexError.value = ''
+  try {
+    const res = await api.post(`/projects/${route.params.id}/knowledge/fs/module-index/`, {
+      action: 'save',
+      index: parsed,
+    })
+    applyKbIndex(res.data)
+    ElMessage.success('索引已保存')
+  } catch (e) {
+    kbIndexError.value = e.response?.data?.error || '保存失败'
+  } finally {
+    kbIndexSaving.value = false
+  }
+}
+
 const openKbGenerator = () => {
   kbGenRawText.value = ''
   kbGenImages.value = []
@@ -1304,6 +1490,39 @@ onUnmounted(() => {
 .kb-not-configured {
   padding: 20px 0;
 }
+
+// ============== 🧩 知识库模块索引弹窗 ==============
+.kb-index-status {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 10px; background: #f5f7fa; border-radius: 6px;
+}
+.kb-index-meta { font-size: 12px; color: #606266; }
+.kb-index-path {
+  font-size: 12px; color: #909399; font-family: ui-monospace, Menlo, Consolas, monospace;
+  margin-left: auto; max-width: 360px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.kb-index-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.kb-index-hint { font-size: 12px; color: #909399; margin: 6px 0 10px; }
+.kb-index-help { margin-bottom: 10px; }
+.kb-index-help-title { font-size: 13px; font-weight: 600; color: #409eff; }
+.kb-index-help-body {
+  font-size: 13px; color: #606266; line-height: 1.75;
+  max-height: 300px; overflow: auto; padding-right: 6px;
+  h4 { margin: 12px 0 6px; font-size: 13px; color: #303133; }
+  ul, ol { margin: 4px 0 4px 18px; padding: 0; }
+  li { margin: 2px 0; }
+  p { margin: 4px 0; }
+  code {
+    background: #f4f4f5; padding: 1px 4px; border-radius: 3px;
+    font-size: 12px; color: #c7254e;
+  }
+}
+.kb-index-json :deep(.el-textarea__inner) {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px; line-height: 1.5;
+}
+.kb-index-error { color: #f56c6c; font-size: 12px; margin-top: 6px; }
 
 .kb-db-fallback {
   .kb-toolbar {

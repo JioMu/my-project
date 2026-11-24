@@ -22,6 +22,9 @@ urlpatterns = [
     path('<int:project_id>/knowledge/check-duplicate/', views.check_kb_duplicate, name='knowledge-check-duplicate'),
     # 知识库（文件系统模式 - Markdown 文件驱动）
     path('<int:project_id>/knowledge/fs/tree/', views.knowledge_fs_tree, name='knowledge-fs-tree'),
+    # 文件知识库的模块索引（墨刀需求分析按模块精准注入知识库）
+    path('<int:project_id>/knowledge/fs/module-index/', views.knowledge_fs_module_index,
+         name='knowledge-fs-module-index'),
     path('<int:project_id>/knowledge/fs/create/', views.knowledge_fs_file_create, name='knowledge-fs-file-create'),
     path('<int:project_id>/knowledge/fs/file/', views.knowledge_fs_file, name='knowledge-fs-file-root'),
     path('<int:project_id>/knowledge/fs/file/<path:file_path>/', views.knowledge_fs_file, name='knowledge-fs-file'),

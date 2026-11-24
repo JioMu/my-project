@@ -13,6 +13,11 @@
       </div>
     </div>
 
+    <!-- 任务级全量运行中：全量会遍历所有画布，此时单画布提交会被后端 409 拒绝 -->
+    <el-alert v-if="protoRunning" type="warning" :closable="false" show-icon class="proto-running-alert"
+      :title="`该任务正在全量生成中（已运行 ${fmtElapsed(protoRunning.elapsed_sec)}）`"
+      description="全量运行已经覆盖所有画布，此时单独提交某个画布会被拒绝（同一批画布重复处理只会白白消耗模型额度）。请等全量结束后再补跑；若确认线程已中断，可在提交时选择「强制重跑」。" />
+
     <el-tabs v-model="activeTab" class="board-tabs">
       <!-- ============ Tab1：画布任务看板（按画布独立分支） ============ -->
       <el-tab-pane label="画布任务看板" name="board">
@@ -97,6 +102,9 @@
                     <span class="page-no">P{{ p.page_no }}</span>
                     <span class="page-name">{{ p.page_name || '未命名画布' }}</span>
                   </div>
+                  <el-tag v-if="runningMap[p.id] !== undefined" type="warning" size="small" effect="dark">
+                    ⏳ 生成中 {{ fmtElapsed(runningMap[p.id]) }}
+                  </el-tag>
                   <el-tag :type="stageMeta(p.current_stage, p.stage_status).type" size="small">
                     {{ stageMeta(p.current_stage, p.stage_status).label }}
                   </el-tag>
@@ -173,6 +181,10 @@
         <el-alert type="info" :closable="false" show-icon
           :title="`当前阶段：${stageMeta(focused.current_stage, focused.stage_status).label}`"
           :description="`单画布模式：每点击一次下方按钮只会对「P${focused.page_no} ${focused.page_name || '未命名画布'}」这一个画布生效，不影响其他画布（原型允许同名画布，以 P 页码区分）。`" />
+
+        <el-alert v-if="focused && runningMap[focused.id] !== undefined" type="warning" :closable="false" show-icon
+          :title="`该画布正在生成中（已运行 ${fmtElapsed(runningMap[focused.id])}）`"
+          description="重复提交不会加快进度，只会让同一画布并行跑多份、重复消耗模型额度并互相覆盖产物。请等待完成；若确认线程已中断（如容器重启），可在提交时选择「强制重跑」。" />
 
         <div class="detail-actions">
           <el-button size="small" :loading="busy" @click="runCanvasStage('struct', focused)">🔧 结构化</el-button>
@@ -271,9 +283,21 @@ export default {
       _fullLoading: false,
       _polling: false,
       pollFailCount: 0,
+      // 正在运行的画布（后端进程内锁快照 [{page_id, action, elapsed_sec}]）。
+      // 用途：① 画布卡片显示「生成中 已 X 分」；② runCanvasStage 提交前拦截重复提交。
+      // 背景：proto 100（2026-11-13）同一画布被 4~7 条线程并行跑，2/3 的模型调用是重复的。
+      runningPages: [],
+      // 任务级（全量/选中联合）运行中：此时单画布提交会被后端 409 拒绝（全量已覆盖该画布）
+      protoRunning: null,
     }
   },
   computed: {
+    // {pageId: 已运行秒数}
+    runningMap() {
+      const map = {}
+      for (const r of this.runningPages || []) map[r.page_id] = r.elapsed_sec || 0
+      return map
+    },
     filteredCases() {
       return this.allCases.filter(c => this.caseFilter === 'all' || c.sourceCanvasId === this.caseFilter)
     },
@@ -436,6 +460,24 @@ export default {
     canvasLabel(p) {
       return (p.parent_name ? (p.parent_name + ' / ') : '') + (p.page_name || ('P' + p.page_no))
     },
+    /** 运行时长展示：<60s 显示秒，否则显示分（避免「生成中 420 秒」这种读起来费劲的文案） */
+    fmtElapsed(sec) {
+      const s = Math.max(0, Number(sec) || 0)
+      if (s < 60) return `${Math.round(s)} 秒`
+      return `${Math.floor(s / 60)} 分 ${String(Math.round(s % 60)).padStart(2, '0')} 秒`
+    },
+    /** 提交前拉取后端实时运行状态（不依赖 3 秒轮询），顺带刷新本地的运行中标记 */
+    async fetchRunningState() {
+      try {
+        const res = await request({ url: `${this.base()}/${this.protoId}/running/`, method: 'get' })
+        const d = res.data || {}
+        this.runningPages = d.running_pages || []
+        this.protoRunning = d.proto_running || null
+        return d
+      } catch (e) {
+        return null   // 探测失败不阻塞提交，交给后端 409 兜底
+      }
+    },
     stageMeta(stage, status) {
       if (status === 'failed') return { label: '失败', type: 'danger' }
       if (status === 'extracting') return { label: '读取中', type: 'warning' }
@@ -488,6 +530,10 @@ export default {
           smoke_json: res.data.smoke_json !== undefined ? res.data.smoke_json : this.proto?.smoke_json,
         }
 
+        // 运行中画布：后端在 detail 里带出进程内锁快照（light/full 都有），
+        // 以服务端为准覆盖本地乐观标记，锁释放后自动消失。
+        this.runningPages = res.data.running_pages || []
+        this.protoRunning = res.data.proto_running || null
         const incoming = (res.data.pages || []).slice().sort((a, b) => (a.page_no || 0) - (b.page_no || 0))
         // 勾选状态以服务端为准（它已持久化），但用户刚点、还没写回完成的改动
         // 不能被轮询结果覆盖 —— 否则会出现"勾了又被弹回去"的抖动。
@@ -557,6 +603,8 @@ export default {
       this._fullLoading = true
       try {
         const res = await request({ url: `${this.base()}/${this.protoId}/`, method: 'get' })
+        this.runningPages = res.data.running_pages || []
+        this.protoRunning = res.data.proto_running || null
         const incoming = (res.data.pages || []).slice().sort((a, b) => (a.page_no || 0) - (b.page_no || 0))
         const pending = this.pendingSelection
         const oldMap = new Map((this.pages || []).map(x => [x.id, x]))
@@ -737,13 +785,53 @@ export default {
         if (!Array.isArray(page.id)) this.$message.info('已取消：请先运行「🔧 结构化」')
         return
       }
+      const pageIds = Array.isArray(page.id) ? page.id : [page.id]
+      // 提交前先问后端实时状态：本地 runningMap/protoRunning 来自 3 秒轮询，
+      // 滞后窗口内连点仍会重复起线程（proto 100 的主要浪费来源）。
+      // 探测失败（网络抖动）不阻塞，交给后端 409 兜底。
+      await this.fetchRunningState()
+      // 后端已按画布加锁（PAGE_RUNS）：同一画布在跑时再提交会被 409 拒绝。
+      // 这里先本地拦一次，给出「已运行 X 分」的可读提示，并允许确认原线程已死后强制重跑。
+      const busyIds = pageIds.filter(id => this.runningMap[id] !== undefined)
+      let forceRun = false
+      if (busyIds.length || this.protoRunning) {
+        let tip
+        if (this.protoRunning) {
+          // 任务级全量运行会遍历所有画布，此时再跑单画布 = 同一批画布重复处理
+          tip = `该任务正在全量生成中（已运行 ${this.fmtElapsed(this.protoRunning.elapsed_sec)}），`
+            + '全量运行已经覆盖这些画布，单独再跑只会重复消耗模型额度。'
+        } else {
+          const names = busyIds.map(id => {
+            const p = this.pages.find(x => x.id === id)
+            return p ? this.canvasLabel(p) : ('#' + id)
+          })
+          const maxSec = Math.max(...busyIds.map(id => this.runningMap[id] || 0))
+          tip = `${names.join('、')} 正在生成中（已运行 ${this.fmtElapsed(maxSec)}）。`
+            + '同一画布并行跑多份不会更快，只会重复消耗模型额度、产物互相覆盖。'
+        }
+        try {
+          await this.$confirm(
+            tip + '若确认原线程已中断（如容器重启），可选择强制重跑。',
+            '画布正在运行',
+            { type: 'warning', confirmButtonText: '强制重跑', cancelButtonText: '知道了' }
+          )
+          forceRun = true
+        } catch (e) {
+          return false
+        }
+      }
       this.busy = true
       try {
-        const pageIds = Array.isArray(page.id) ? page.id : [page.id]
         await request({
           url: `${this.base()}/${this.protoId}/${action}/`,
           method: 'post',
-          data: { page_ids: pageIds },
+          data: { page_ids: pageIds, force_run: forceRun },
+        })
+        // 本地乐观标记：轮询要 3 秒后才回填服务端状态，不等的话这 3 秒内用户还能再点一次
+        pageIds.forEach(id => {
+          if (this.runningMap[id] === undefined) {
+            this.runningPages.push({ page_id: id, action, elapsed_sec: 0 })
+          }
         })
         if (!Array.isArray(page.id)) {
           this.$message.success(`已为画布「${this.canvasLabel(page)}」提交${this.stageMeta(page.current_stage, page.stage_status).label}的运行请求`)
@@ -754,7 +842,10 @@ export default {
         // 同屏出现"提交失败 404"和"提交成功"两条互相矛盾的消息，误导极强。
         return true
       } catch (e) {
-        this.$message.error('提交失败：' + (e.response?.data?.detail || e.message))
+        const st = e.response?.status
+        const detail = e.response?.data?.detail || e.message
+        // 409 = 后端画布锁判定该画布正在运行，文案已含画布名与已运行时长
+        this.$message.error((st === 409 ? '未启动：' : '提交失败：') + detail)
         return false
       } finally {
         this.busy = false

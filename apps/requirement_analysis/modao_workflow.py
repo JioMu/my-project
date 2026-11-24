@@ -13,6 +13,7 @@
 向量去重（方案 A）：p7 之前用 Chroma(bge-m3) 对三路测试点做语义近邻去重。
 """
 import os
+import hashlib
 import json
 import uuid
 import logging
@@ -54,6 +55,43 @@ def _wf_tlog(proto_id, msg, t0=None):
         pass
 
 
+# ---------- prompt 预算（2026-11-24）----------
+# 背景：生产 proto 100 阶段3 单次请求可达 18 万 token，来源是"同一份内容被多重循环重复注入"：
+#   · 知识库（_kb_suffix）在「画布 × 模块 × 批次」里每次带一份，且原本无字符上限；
+#   · P6(PCI 识别) 在模块循环里每次塞一份**全量**需求原文 _source_text。
+# 这里给出上限后，单次注入量可预期；PROMPT_WARN_CHARS 用于把仍然超大的请求暴露到 work_log，
+# 避免下次又靠猜。
+# 知识库注入预算：不是"能塞多少"，而是"在有限预算里装最相关的段"。
+# 实测（2026-11-24，生产 knowledge-base）：单个业务模块目录 2.7 万字符
+# （Mini2/15_心情罐子 = 心情罐子.md 16763 + 心情罐子小组件.md 10691），
+# 所以 6000 只能留下 22% 且会整份丢掉后一个文件；12000 ≈ 可覆盖该模块文档的主要段落，
+# 同时仍远小于原来"整目录 × 每模块 × 每批"的无界重复注入。
+KB_SUFFIX_MAX_CHARS = 12000
+# 同一模块的多批次里，只有第 1 批注入完整知识库，后续批次改用精简预算（2026-11-24）：
+# 每批是一次独立的模型调用（无对话上下文），完全不注入会让后续批次丢掉业务术语/既有规则，
+# 但每批都带 12000 字符又等于把同一份背景重复买 N 次。取"首批完整 + 后续只留最相关段落"。
+KB_FOLLOWUP_MAX_CHARS = 2500
+P6_REQUIREMENT_MAX_CHARS = 6000   # P6 单模块需求原文上限（替代全量原文）
+CLARIFY_SOURCE_MAX_CHARS = 60000  # 阶段2 审查用原文/摘要上限（实测原文 54 万、摘要 57 万字符）
+SPLIT_SUMMARY_MAX_CHARS = 60000   # P1 模块拆分注入的摘要上限（多画布合并视图实测 28~57 万字符）
+PROMPT_WARN_CHARS = 60000         # 单次 prompt 字符数告警阈值（中文约 4 万 token）
+
+
+def _trim_prompt_text(text: str, max_chars: int, note: str = '') -> str:
+    """按**行边界**把要注入 prompt 的长文本截到 max_chars，并标注"已截断"。
+
+    为什么必须留标记：模型看不到的内容不能当成"需求缺失"，否则澄清阶段会把
+    截断掉的部分全报成 missing_points（比不截断更误导）。所以截断一律带说明。
+    """
+    if not text or not max_chars or max_chars <= 0 or len(text) <= max_chars:
+        return text
+    cut = text.rfind('\n', 0, max_chars)
+    if cut < max_chars * 0.6:
+        cut = max_chars
+    tail = note or f'\n\n（内容共 {len(text)} 字符，已按 {max_chars} 字符预算截断，未展示部分请勿判定为缺失）'
+    return text[:cut].rstrip() + tail
+
+
 def _timed_stage(label):
     """装饰器：记录某个工作流阶段的开始/结束与墙钟耗时。
 
@@ -88,6 +126,27 @@ def _timed_stage(label):
 
 MEDIA_ROOT = os.environ.get('MEDIA_ROOT', 'media')
 DEDUP_THRESHOLD = 0.80  # 余弦相似度阈值（中文需求语义去重，优化后降低避免漏网）
+
+# 产物元数据版本：改动提示词/解析逻辑时同步更新，用于线上结果差异归因。
+MODAO_DESIGN_PROMPT_VERSION = '2026-11-16'
+
+# ---------- 模型额度类错误的显式识别（2026-11-24）----------
+# 402 余额不足属于**硬错误且不可自愈**：旧行为是每个模块各自 try/except 打印一行就继续，
+# 最终仍然写回 0 条测试点、把画布标成 done、任务标成 testpoints_ready —— 用户看不出异常，
+# 还会基于空产物继续走用例/冒烟，等到发现时钱和时间都白花。
+# 现在：识别到额度错误立即停止后续调用（避免雪崩式重试），并把失败显式落到画布/任务状态。
+_QUOTA_ERROR_HINTS = ('insufficient balance', 'insufficient_quota', '402', '余额不足',
+                      '配额不足', 'exceeded your current quota')
+
+
+def _is_quota_error(err) -> bool:
+    text = str(err or '').lower()
+    return any(k in text for k in _QUOTA_ERROR_HINTS)
+
+
+def _quota_error_message(err) -> str:
+    return ('模型额度不足，已中止生成（未产出有效测试点/用例）。'
+            '请充值或用有效的 API Key 后重跑。原始错误：' + str(err or '')[:200])
 
 
 # ---------- 解析工具 ----------
@@ -1327,7 +1386,7 @@ class ModaoWorkflow:
         return analyzer, writer, embedder
 
     # ---------- LLM / 向量 基础 ----------
-    def _llm(self, config, prompt: str, max_tokens: int = 8000, timeout: int = 600, temperature: float = None, return_meta: bool = False):
+    def _llm(self, config, prompt: str, max_tokens: int = 8000, timeout: int = 600, temperature: float = None, return_meta: bool = False, label: str = ''):
         """调用 LLM。带超时保护：单条调用超过 timeout 秒即抛 asyncio.TimeoutError，
         由上层（run_design_phase1 模块级 try/except）捕获并降级，避免窗口永久卡死。
 
@@ -1346,7 +1405,19 @@ class ModaoWorkflow:
         role_label = getattr(config, 'role', '?')
         temp_label = f't={temperature}' if temperature is not None else f't={config.temperature}'
         prompt_line1 = (prompt.strip() or '').split('\n')[0][:60]
-        print(f'[LLM] ▶ 调用 {model_label} (role={role_label}) | {temp_label} | max_tokens={max_tokens} | 提示: {prompt_line1}...', flush=True)
+        print(f'[LLM] ▶ 调用 {model_label} (role={role_label}) | {temp_label} | max_tokens={max_tokens} '
+              f'| prompt={len(prompt)}字符 | 提示: {prompt_line1}...', flush=True)
+        # 单次 prompt 超阈值立刻暴露到 work_log（2026-11-24）：
+        # 18 万 token 的请求不该等到事后翻 timing.log 才发现，超限时直接在任务日志里点名。
+        if len(prompt) >= PROMPT_WARN_CHARS:
+            tag = f' {label}' if label else ''
+            logger.warning('[LLM] prompt 过大 %d 字符（阈值 %d）%s 首行=%s',
+                           len(prompt), PROMPT_WARN_CHARS, tag, prompt_line1)
+            try:
+                self._log(f'  ⚠️ 单次 prompt 过大：{len(prompt)} 字符（阈值 {PROMPT_WARN_CHARS}）{tag}；'
+                          f'请检查是否重复注入了全量原文/知识库')
+            except Exception:
+                pass
         messages = [{'role': 'user', 'content': prompt}]
         try:
             result = asyncio.run(
@@ -1549,13 +1620,23 @@ class ModaoWorkflow:
         return keep, len(removed), removed
 
     def _log(self, msg: str):
-        """追加工作日志到 prototype.work_log（带时间戳）。"""
+        """追加工作日志到 prototype.work_log（带时间戳）。
+
+        2026-11-24：并行画布运行下，work_log 也是"读旧值→追加→整列写回"，
+        两个线程会互相吞掉对方的日志（排查时看到的日志顺序交错但内容缺失）。
+        这里用任务级写锁串行化，并在锁内 refresh 该列，保证不丢行。
+        锁可重入，收口函数内部调用 _log 不会死锁。
+        """
         from datetime import datetime as dt
+        from .modao_runlock import proto_write_lock
+
         ts = dt.now().strftime('%H:%M:%S')
         entry = f"[{ts}] {msg}\n"
-        self.prototype.work_log = (self.prototype.work_log or '') + entry
-        # 同时更新 updated_at，保证超时看门狗能感知任务仍在推进，避免误判为卡死
-        self.prototype.save(update_fields=['work_log', 'updated_at'])
+        with proto_write_lock(self.prototype.pk):
+            self.prototype.refresh_from_db(fields=['work_log'])
+            self.prototype.work_log = (self.prototype.work_log or '') + entry
+            # 同时更新 updated_at，保证超时看门狗能感知任务仍在推进，避免误判为卡死
+            self.prototype.save(update_fields=['work_log', 'updated_at'])
 
     def ask_question(self, stage: int, question: str, max_tokens: int = 4000) -> str:
         """针对某阶段产物进行答疑（人工疑点解答），返回 AI 回答文本。"""
@@ -1635,6 +1716,19 @@ class ModaoWorkflow:
             self._log('未提供有效的需求地址，读取中止')
             return {'pages': []}
 
+        # 覆盖前先留存上一次的元数据与融合条数作为对比基线（2026-11-16）。
+        # 实测 deepseek-chat 在 temperature=0 下同一 prompt 三次输出仍为 492/471/489 字
+        # （服务端 batch/MoE 路由导致，官方无 seed），所以「稳定」不能只靠温度：
+        # 必须让重读的差异可见、可对比，避免把模型波动误判成代码或文档变更。
+        prev_meta: Dict[str, Any] = {}
+        prev_fused_count = 0
+        try:
+            _prev_json = json.loads(self.prototype.extracted_json or '{}')
+            prev_meta = _prev_json.get('generation_meta') or {}
+            prev_fused_count = len(_prev_json.get('fused_requirements') or [])
+        except Exception:  # noqa: BLE001
+            prev_meta, prev_fused_count = {}, 0
+
         self.prototype.status = 'extracting'
         self.prototype.save(update_fields=['status'])
         self._log(f'开始需求读取，共 {len(urls)} 个地址...')
@@ -1642,6 +1736,7 @@ class ModaoWorkflow:
         all_pages = []
         all_warnings = []
         all_fused_requirements = []
+        all_gen_meta = {}
         partial_flag = False
         for ui, u in enumerate(urls, 1):
             try:
@@ -1670,6 +1765,7 @@ class ModaoWorkflow:
                     all_pages.append(p)
                 all_warnings.extend(data.get('warnings') or [])
                 all_fused_requirements.extend(data.get('fused_requirements') or [])
+                all_gen_meta.update(data.get('generation_meta') or {})
                 # 超时导致的部分成功：明确告知用户已读 N 页、可继续读取补齐
                 if data.get('partial'):
                     partial_flag = True
@@ -1837,7 +1933,27 @@ class ModaoWorkflow:
             'dual_fusion': bool(dual_fusion),
             'fused_requirements': all_fused_requirements,
             'warnings': all_warnings,
+            # 归因元数据：模型/温度/提示词版本 + 本次融合条数与指纹。
+            # 下次重读时与 previous_run 对比即可判断「是模型波动还是文档/代码变了」。
+            'generation_meta': {
+                **all_gen_meta,
+                'run_at': datetime.datetime.now().isoformat(timespec='seconds'),
+                'fused_count': len(all_fused_requirements),
+                'fused_md5': hashlib.md5(
+                    json.dumps(all_fused_requirements, ensure_ascii=False).encode()
+                ).hexdigest()[:12],
+                'design_prompt_version': MODAO_DESIGN_PROMPT_VERSION,
+            },
+            'previous_run': ({
+                'generation_meta': prev_meta,
+                'fused_count': prev_fused_count,
+            } if prev_fused_count else None),
         }, ensure_ascii=False)
+        if prev_fused_count:
+            self._log(
+                f'[GEN_META] 本次融合 {len(all_fused_requirements)} 条，上次 {prev_fused_count} 条'
+                f'（模型 {prev_meta.get("fusion_model") or "-"}→{all_gen_meta.get("fusion_model") or "-"}）；'
+                '模型非严格确定性，小幅波动属正常，差异过大请先核对文档是否改版')
         self.prototype.source_type = source_type
         # 多页原型如果超过 20% 的页面是完全相同截图，说明画布切换不可信；
         # 保留所有读取产物供排查，但阻断结构化和后续用例生成。
@@ -2193,14 +2309,120 @@ class ModaoWorkflow:
             return qs.filter(page_name__in=sel_names)
         return qs
 
-    def _advance_selected_pages(self, stage, status='done', error=None):
+    # ---------- 阶段3 收口（并行安全，2026-11-24）----------
+    def _other_pages_running(self, own_page_ids):
+        """同任务下是否还有**别的画布**在跑。
+
+        收口发生在 job 释放自身画布锁之前，必须排除本批画布，否则永远判定
+        "还有人在跑"而不敢收口。直接读 modao_runlock（Redis 后端）：多 worker 下
+        也能看到别的进程在跑的画布，不再局限于本进程内存。
+        """
+        try:
+            from .modao_runlock import running_page_runs as _running_page_runs
+            own = {int(x) for x in (own_page_ids or []) if x is not None}
+            return [r for r in _running_page_runs(self.prototype.pk) if r['page_id'] not in own]
+        except Exception as e:
+            # 不能静默返回 []：那会让"还有画布在跑"永远为假，收口抢终态、并行照样互相覆盖。
+            logger.warning(f'读取并行画布运行状态失败（按无并行处理）: {e}')
+            return []
+
+    def _settle_stage3(self, kind, own_pages, quota_msg=''):
+        """阶段3 收口：任务级串行 + 基于最新 DB 重算全局视图。
+
+        解决的问题：不同画布可以并行跑（每条线程末尾都会写
+        ``final_testpoints_json / status / current_stage``），
+        单字段互相覆盖会丢产物（proto 100 实测全局条数 115 → 113 倒退）、
+        状态抖动（A 刚 testpoints_ready，B 又改回 designing）。
+
+        做法：
+          1. 在任务级写锁内执行；
+          2. 进锁后 ``refresh_from_db()`` 再重算，保证包含别的线程刚落库的画布；
+          3. 还有别的画布在跑时只落全局视图、不改任务终态（交给最后一个收口者）。
+
+        kind: 'testpoints'（第一段）| 'cases'（第二段）
+        返回 ``{'count', 'status', 'deferred', 'failed_pages'}``。
+        """
+        from .modao_runlock import proto_write_lock
+
+        proto = self.prototype
+        own_ids = {getattr(p, 'id', None) for p in (own_pages or [])}
+        own_ids.discard(None)
+        with proto_write_lock(proto.pk):
+            proto.refresh_from_db()
+            if kind == 'testpoints':
+                merged = self._merge_page_testpoints()
+                try:
+                    count = len(json.loads(merged or '[]'))
+                except Exception:
+                    count = 0
+                proto.final_testpoints_json = merged
+                fields = ['final_testpoints_json', 'status', 'current_stage', 'error_message']
+            else:
+                cases, smoke = self._merge_page_testcases()
+                proto.testcases_json = json.dumps(cases, ensure_ascii=False)
+                if smoke:
+                    proto.smoke_json = json.dumps(smoke, ensure_ascii=False)
+                ai_agg = []
+                for _p in proto.pages.all():
+                    try:
+                        _ai = json.loads(_p.page_ai_testcases_json or '[]')
+                    except Exception:
+                        _ai = []
+                    if isinstance(_ai, list):
+                        ai_agg.extend(_ai)
+                proto.ai_testcases_json = json.dumps(ai_agg, ensure_ascii=False)
+                count = len(cases)
+                fields = ['testcases_json', 'smoke_json', 'ai_testcases_json',
+                          'status', 'current_stage', 'error_message']
+
+            proto.current_stage = max(proto.current_stage or 0, 3)
+            others = self._other_pages_running(own_ids)
+            # 额度不足是硬错误（整个账号的模型都不可用）：立即落到 failed 让用户马上看到，
+            # 不能因为"还有别的画布在跑"就推迟收口，否则用户会干等到最后一个画布失败。
+            if others and not quota_msg:
+                proto.save(update_fields=fields)
+                names = '、'.join('P%s' % r['page_id'] for r in others[:5])
+                self._log(f'其它画布仍在运行（{names}…），本批只更新全局合并视图（{count} 条），'
+                          '任务状态由最后一个画布结束时收口。')
+                return {'count': count, 'status': proto.status, 'deferred': True,
+                        'failed_pages': []}
+
+            all_failed = [p.page_name for p in proto.pages.all() if p.stage_status == 'failed']
+            if quota_msg:
+                final_status, fail_msg = 'failed', quota_msg
+            elif count == 0:
+                final_status = 'failed'
+                head = ('测试点生成为空（合并后 0 条）' if kind == 'testpoints'
+                        else '用例生成为空（0 条）')
+                fail_msg = head + '，已判定失败而非完成。'
+                if all_failed:
+                    fail_msg += '失败画布：' + '、'.join(all_failed[:8])
+            else:
+                final_status = 'testpoints_ready' if kind == 'testpoints' else 'done'
+                fail_msg = ''
+                if all_failed:
+                    head = ('部分画布未产出测试点：' if kind == 'testpoints'
+                            else '部分画布未产出用例：')
+                    fail_msg = head + '、'.join(all_failed[:8])
+            proto.status = final_status
+            proto.error_message = fail_msg
+            proto.save(update_fields=fields)
+            return {'count': count, 'status': final_status, 'deferred': False,
+                    'failed_pages': all_failed}
+
+    def _advance_selected_pages(self, stage, status='done', error=None, pages=None):
         """A2-b：把任务下所有「已勾选」画布的画布级进度推进到指定阶段。
 
         结构化/澄清/测试点合并是任务级全局聚合操作，完成后所有参与画布统一推进；
         回退时由回退接口单独调用本方法降级。
+
+        pages：限定要推进的画布集合（2026-11-24 新增）。默认 None = 当前目标画布全集。
+        存在的意义：逐画布批量跑时，某个画布失败后**不能**再被本方法统一改成 done
+        （旧行为会把刚 mark_stage(failed) 的结果覆盖成 done 并清空 error_message，
+        造成「画布显示完成但 0 条产物」的静默失败）。
         """
         try:
-            pages = self._target_pages_qs()
+            pages = self._target_pages_qs() if pages is None else pages
             for p in pages:
                 # 只在前进时取 max；回退（stage 更小）时由调用方直接赋值
                 if stage >= p.current_stage:
@@ -2248,12 +2470,73 @@ class ModaoWorkflow:
             return '\n\n'.join(parts)
         return self.prototype.requirement_summary or ''
 
-    def _match_page_text_for_module(self, mod_name: str, mod: dict = None, page_names=None) -> str:
-        """注入该模块的结构化需求到 P2 prompt。
+    def _defect_hint_for_module(self, mod_name: str, mod_features=None) -> str:
+        """画布级历史缺陷注入块（2026-11-17 新增，禅道bug反馈闭环）。
+
+        分层策略（PoC v2 实验定稿）：
+        - 召回 top-6 且业务域集中（≤3个域）→ 注入具体 bug 案例
+        - 召回分散（≥4个域）或为空 → 降级为高发域频次提示（过滤"未分类"）
+        - 项目未开 defect_vector_enabled 开关 / 无映射 / 异常 → 返回空串，不影响原 prompt
+        """
+        try:
+            from apps.zentao.defect_sync import (
+                bucket_of, domain_frequency, query_defects_for_page,
+            )
+            from apps.zentao.models import ZentaoProductMapping
+            project = getattr(self.prototype, 'project', None)
+            if not project:
+                self._log(f'[defect-inject] 模块[{mod_name}] 未注入：原型未关联项目')
+                return ''
+            mapping = ZentaoProductMapping.objects.filter(project=project).first()
+            if not mapping or not getattr(mapping, 'defect_vector_enabled', False):
+                return ''
+            feats = [str(f) for f in (mod_features or []) if f][:5]
+            query_text = mod_name + (' ' + ' '.join(feats) if feats else '')
+            hits = [h for h in query_defects_for_page(project, query_text, top_k=6)
+                    if h.get('title')]
+            if hits:
+                # 分层判定用业务域分桶（v2 实验定稿），不用 merge_domain 域名
+                # （其粒度不齐、未分类占比高，会把高质量召回误判为分散）
+                buckets = {bucket_of(h['title']) for h in hits}
+                if len(buckets) >= 4:
+                    hits = []  # 召回分散，具体案例不可信 → 降级
+            if hits:
+                lines = [f"- [{h.get('domain', '')}] {h['title']}" for h in hits[:6]]
+                self._log(f'[defect-inject] 模块[{mod_name}] 注入历史缺陷案例 {len(lines)} 条'
+                          f'（召回{len(hits)}条，query: {query_text[:60]}）')
+                return (
+                    '\n\n【本项目相关历史缺陷（禅道实据，已闭环）】'
+                    '以下为该功能域真实踩坑记录，生成测试点时必须针对性设计验证场景：\n'
+                    + '\n'.join(lines)
+                    + '\n注意：以上仅作为该功能域的踩坑参考，勿据此扩展本需求不包含的场景。'
+                )
+            freq = [f for f in domain_frequency(project, top_n=5)
+                    if f.get('domain') and f['domain'] != '未分类']
+            if not freq:
+                self._log(f'[defect-inject] 模块[{mod_name}] 未注入：召回为空且无高发域统计')
+                return ''
+            lines = [f"- {f['domain']}：近一年 {f['count']} 条已闭环缺陷，属高发域"
+                     for f in freq]
+            self._log(f'[defect-inject] 模块[{mod_name}] 召回分散/为空，降级为高发域频次提示 {len(lines)} 条')
+            return (
+                '\n\n【本项目历史高发缺陷域（统计）】以下业务域历史上缺陷高发，'
+                '如与本模块相关，请重点覆盖其边界与异常场景：\n' + '\n'.join(lines)
+            )
+        except Exception as e:
+            logger.warning(f'画布缺陷注入失败（忽略，不影响生成）: {e}')
+            return ''
+
+    def _match_page_text_for_module(self, mod_name: str, mod: dict = None, page_names=None,
+                                    purpose: str = 'testpoint') -> str:
+        """注入该模块的结构化需求到 prompt。
 
         优先使用 fused_requirements（阶段0 已由 LLM+OCR 逐页提取、按 module 归类的结构化需求），
         它们含 feature + interaction + evidence，是测试点生成的最高质量输入。
         fused 无匹配时才回退到页面 text 匹配。
+
+        purpose: 'testpoint'（P2 生成测试点）| 'pci'（P6 识别待确认问题）。
+                 数据相同、标题文案不同：P6 复用本方法的 5000/4000 字符预算，
+                 但标题不能写"请生成测试点"，否则会误导模型跑偏。
         """
         if not self.prototype.extracted_json or not mod_name:
             return ''
@@ -2264,8 +2547,13 @@ class ModaoWorkflow:
         # ① 优先：fused_requirements 按 module 匹配（兼容细分后的「父模块-来源页」子模块名）
         rel = self._fused_entries_for_module(mod_name)
         if rel:
-            parts = [f'\n\n【该模块已提取的结构化需求（LLM+OCR 逐条）】以下为模块「{mod_name}」的 {len(rel)} 条需求，'
-                     f'请严格基于这些具体需求生成测试点，不要泛化或臆造：']
+            if purpose == 'pci':
+                head_note = (f'\n\n【该模块已提取的结构化需求（LLM+OCR 逐条）】以下为模块「{mod_name}」的 {len(rel)} 条需求，'
+                             f'请据此判断哪些环节信息不足、存在歧义或需要人工确认：')
+            else:
+                head_note = (f'\n\n【该模块已提取的结构化需求（LLM+OCR 逐条）】以下为模块「{mod_name}」的 {len(rel)} 条需求，'
+                             f'请严格基于这些具体需求生成测试点，不要泛化或臆造：')
+            parts = [head_note]
             used_len = 0
             max_total = 5000
             for i, r in enumerate(rel, 1):
@@ -2314,7 +2602,13 @@ class ModaoWorkflow:
             mod_keywords.update(_re.findall(r'[\u4e00-\u9fa5]{2,6}', str(f)))
         if not mod_keywords:
             mod_keywords = mod_words
-        parts = [f'\n\n【对应原型的页面关键需求（便签/批注，已按模块相关性抽取）】以下内容属于模块「{mod_name}」，请基于这些具体需求生成测试点：']
+        if purpose == 'pci':
+            page_head = (f'\n\n【对应原型的页面关键需求（便签/批注，已按模块相关性抽取）】以下内容属于模块「{mod_name}」，'
+                         f'请据此判断哪些环节信息不足、存在歧义或需要人工确认：')
+        else:
+            page_head = (f'\n\n【对应原型的页面关键需求（便签/批注，已按模块相关性抽取）】以下内容属于模块「{mod_name}」，'
+                         f'请基于这些具体需求生成测试点：')
+        parts = [page_head]
         used_len = 0
         max_total = 4000
         for p in matched[:3]:
@@ -2341,6 +2635,46 @@ class ModaoWorkflow:
             used_len += len(block)
             parts.append(f"\n### 页面「{p.get('page_name','未命名')}」（第{p.get('page_no')}页）\n{block}")
         return '\n'.join(parts) if len(parts) > 1 else ''
+
+    def _module_requirement_text(self, mod_name: str, mod: dict = None, page_names=None,
+                                 summary_text: str = '',
+                                 max_chars: int = P6_REQUIREMENT_MAX_CHARS) -> str:
+        """按模块摘取需求原文，替代把**全量** _source_text 注入每个模块的 P6(PCI 识别)。
+
+        为什么必须改（2026-11-24）：P6 在模块循环里，原实现每个模块都塞一份全量需求原文，
+        实测阶段3 单次可达 18 万 token，其中绝大部分是同一份需求被重复注入 N 次。
+        这里改用「本模块跨模块影响/风险摘要 + 本模块结构化需求/画布原文」，
+        已由 _match_page_text_for_module 内建 5000/4000 字符预算；仍超预算再硬截一次。
+
+        兜底：模块匹配不到（fused 与页面文本都没有）时退回全量原文的头部，
+        保证 prompt 不为空（P6 没有需求输入时同样会瞎编）。
+        """
+        parts = []
+        try:
+            ctx = self._extract_module_context(mod_name, summary_text or '')
+            if ctx:
+                parts.append('【本模块跨模块影响 / 特有风险（来自阶段1结构化摘要）】\n' + ctx)
+        except Exception as e:
+            logger.warning('P6 模块上下文提取失败（忽略）: %s', e)
+        try:
+            related = self._match_page_text_for_module(mod_name, mod, page_names, purpose='pci')
+            if related:
+                parts.append(related)
+        except Exception as e:
+            logger.warning('P6 模块原文匹配失败（忽略）: %s', e)
+
+        text = '\n'.join(p for p in parts if p).strip()
+        if not text:
+            # 兜底用全量原文头部。大原型上 _source_text 要拼几十万字符，同一任务里
+            # 多个模块都可能落到这里 → 按 (page_names, 预算) 缓存一次，别重复拼接
+            cache_key = (tuple(sorted(page_names)) if page_names else None, max_chars)
+            cache = getattr(self, '_p6_fallback_cache', None) or {}
+            if cache_key not in cache:
+                cache[cache_key] = _trim_prompt_text(
+                    (self._source_text(page_names) or '').strip(), max_chars)
+                self._p6_fallback_cache = cache
+            text = cache[cache_key]
+        return _trim_prompt_text(text, max_chars)
 
     def _extract_module_context(self, mod_name: str, summary_text=None) -> str:
         """从阶段1 requirement_summary 提取当前模块的跨模块关联影响与特有风险，
@@ -2584,10 +2918,29 @@ class ModaoWorkflow:
         return parsed
 
     # ---------- 项目知识库（辅助生成 + 自适应闭环）----------
-    def _kb_context(self, query_hint: str = '') -> str:
+    @staticmethod
+    def _kb_hint(mod_name, features=None):
+        """知识库检索 hint：模块名 + 该模块功能点。
+
+        只给模块名时段落级相关性选择的区分度不足（命中的整个目录都与该模块相关，
+        选不出重点）；带上 features 才能把"该模块做什么"的关键段落顶到前面。
+        限 6 个，避免 hint 过长把向量检索的焦点冲淡。
+        """
+        if isinstance(features, (list, tuple, set)):
+            extra = [str(f).strip() for f in features if str(f).strip()][:6]
+        else:
+            extra = [str(features).strip()] if features else []
+        return (mod_name or '') + ((' ' + '、'.join(extra)) if extra else '')
+
+    def _kb_context(self, query_hint: str = '', max_chars: int = None) -> str:
         """读取本项目知识库上下文，按 query_hint 做语义检索 top-3 最相关片段。
-        query_hint 为空时退化为全量读取（兼容旧调用）；非空时走 RAG 精准检索。"""
-        cache_key = f'_kb_cache_{hash(query_hint)}'
+
+        query_hint 为空时退化为全量读取（兼容旧调用）；非空时走 RAG 精准检索。
+        max_chars: 单次注入预算覆盖（默认 KB_SUFFIX_MAX_CHARS，只能往小调，不能突破硬上限）。
+                   同模块多批次时用它区分"首批完整 / 后续精简"。
+        """
+        budget = min(int(max_chars or KB_SUFFIX_MAX_CHARS), KB_SUFFIX_MAX_CHARS)
+        cache_key = f'_kb_cache_{hash((query_hint, budget))}'
         if getattr(self, cache_key, None) is not None:
             return getattr(self, cache_key)
 
@@ -2602,23 +2955,26 @@ class ModaoWorkflow:
                 return ''
 
             if query_hint:
-                # RAG 精准检索：按当前模块/测试点语义检索 top-3
+                # RAG 精准检索：按当前模块/测试点语义检索 top-3 + 字符预算
                 ctx = AIModelService.build_knowledge_context_from_project(
-                    project, query_text=query_hint, max_chunks=3) or ''
+                    project, query_text=query_hint, max_chunks=3,
+                    max_chars=budget) or ''
             else:
-                # 全量读取（兼容旧调用）
+                # 无 hint：用需求全文做检索（兼容旧调用），同样受预算约束
                 ctx = AIModelService.build_knowledge_context_from_project(
-                    project, query_text=self._source_text()) or ''
+                    project, query_text=self._source_text(),
+                    max_chars=budget) or ''
         except Exception as e:
             logger.warning(f'读取项目知识库失败（降级为无知识库）: {e}')
             ctx = ''
         setattr(self, cache_key, ctx)
         return ctx
 
-    def _kb_suffix(self, query_hint: str = '') -> str:
+    def _kb_suffix(self, query_hint: str = '', max_chars: int = None) -> str:
         """拼接到各阶段 prompt 末尾的知识库参考段（无知识库时返回空串）。
-        query_hint: 可选，用于按需精准检索相关片段。"""
-        ctx = self._kb_context(query_hint=query_hint)
+        query_hint: 可选，用于按需精准检索相关片段。
+        max_chars: 可选，覆盖单次预算（同模块多批次时：首批完整、后续精简）。"""
+        ctx = self._kb_context(query_hint=query_hint, max_chars=max_chars)
         if not ctx:
             return ''
         return (
@@ -2627,6 +2983,25 @@ class ModaoWorkflow:
             + "\n（请结合上述项目业务背景与既有测试约束来辅助本次分析与生成；"
               "不要重复知识库中已明确的内容，聚焦于本次需求新增/变化的部分）"
         )
+
+    def _bounded_summary(self, text: str, max_chars: int = SPLIT_SUMMARY_MAX_CHARS) -> str:
+        """给「整份结构化摘要」的注入加预算。
+
+        多画布合并后的 requirement_summary 实测可达 28~57 万字符（dev proto 112/110），
+        而 P1 模块拆分、阶段2 审查都把它整份塞进 prompt —— 这种请求必然被供应商截断或直接报错。
+        这里只做预算 + 显式标记；治本（按画布分批拆分/审查）需要单独改造。
+        注意：截断后尾部模块可能拆不出来，靠既有的「遗漏模块聚焦补全」兜底
+        （补全用的骨架预填了 expected_names，不依赖被截断的那段原文）。
+        """
+        raw = (text or '').strip()
+        if not max_chars or max_chars <= 0 or len(raw) <= max_chars:
+            return raw
+        try:
+            self._log(f'  ⚠️ 摘要 {len(raw)} 字符超预算，按 {max_chars} 字符截断后注入'
+                      f'（尾部模块可能需「遗漏模块补全」补拆）')
+        except Exception:
+            pass
+        return _trim_prompt_text(raw, max_chars)
 
     def _build_focused_split_prompt(self, name: str, expected_names, expected_module_list: str) -> str:
         """为【单个】遗漏模块构造聚焦补全 prompt。
@@ -2661,7 +3036,7 @@ class ModaoWorkflow:
         )
         return render_prompt(
             P1_MODULE_SPLIT,
-            requirement_yaml=self.prototype.requirement_summary,
+            requirement_yaml=self._bounded_summary(self.prototype.requirement_summary),
             expected_module_list=expected_module_list,
             module_skeleton=single_skeleton,
             focus_instruction=focus_instruction,
@@ -2719,7 +3094,8 @@ class ModaoWorkflow:
             # 否则 p15/p17 两个「连胜状态」的原文会一起进 LLM，摘要里就出现两个一样的模块。
             text = self._source_text_for_pages({(p.page_name, p.page_no)})
             prompt = render_prompt(P0_REQUIREMENT_STRUCT, requirement_text=text) + self._kb_suffix()
-            out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0)
+            out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0,
+                            label=f'P0 结构化[{p.page_name}]')
             parsed = _parse_yaml(_extract_block(out, 'yaml'))
             if isinstance(parsed, dict):
                 missing_sections = [
@@ -2869,7 +3245,18 @@ class ModaoWorkflow:
             structured = '\n\n'.join(summaries) if summaries else ''
         else:
             structured = (self.prototype.requirement_summary or '').strip()
+        # 多画布摘要合并后可能几十万字符（dev 实测 28~57 万）：整份塞进审查 prompt 必然超上下文
+        structured = self._bounded_summary(structured, CLARIFY_SOURCE_MAX_CHARS)
         source_text = self._source_text().strip()
+        # 原文可能几十万字符（dev 实测 proto 110 = 54 万字符）：全量塞进审查 prompt
+        # 必然超模型上下文，表现为请求被供应商截断或直接报错。按预算截断 + 显式标记。
+        raw_len = len(source_text)
+        if raw_len > CLARIFY_SOURCE_MAX_CHARS:
+            source_text = _trim_prompt_text(
+                source_text, CLARIFY_SOURCE_MAX_CHARS,
+                note=(f'\n\n（原始内容共 {raw_len} 字符，已按 {CLARIFY_SOURCE_MAX_CHARS} 字符预算截断；'
+                      f'未展示部分请勿判定为"缺失"或"模糊"）'))
+            self._log(f'  ⚠️ 澄清原文 {raw_len} 字符，已截断至 {CLARIFY_SOURCE_MAX_CHARS} 以防请求超限')
         confirmed_scope = structured or source_text
         scope_note = (
             '结构化摘要是本阶段的需求范围边界。原始内容仅用于验证摘要是否有遗漏或无依据表述；'
@@ -3188,6 +3575,8 @@ class ModaoWorkflow:
             self._log('没有可选画布，测试点生成中止')
             return {'final_testpoints': 0, 'phase': 1}
         total = 0
+        ok_pages, failed_pages = [], []
+        quota_msg = ''
         for p in pages:
             # 终止检查点：用户可在阶段3第一段中途停止，已生成测试点的画布保留
             pid = getattr(self.prototype, 'id', None)
@@ -3201,23 +3590,57 @@ class ModaoWorkflow:
             self._log(f'  ▶ 画布[{p.page_name}] 测试点合并...')
             try:
                 res = self.run_design_phase1(page=p)
+                if isinstance(res, dict) and res.get('error'):
+                    # 阶段内部已把画布标 failed 并落库（模块拆分解析失败/覆盖校验失败/0 条测试点/额度不足）
+                    failed_pages.append((p, res['error']))
+                    self._log(f'  ✗ 画布[{p.page_name}] 测试点未产出：{res["error"]}')
+                    if res['error'] == 'quota_exceeded':
+                        # 额度不足是硬错误：剩余画布必然同样失败，立刻中止而不是逐个烧一遍
+                        quota_msg = p.error_message or _quota_error_message(res['error'])
+                        break
+                    continue
                 cnt = res.get('final_testpoints', 0) if isinstance(res, dict) else 0
                 total += cnt
+                ok_pages.append(p)
                 self._log(f'  ✔ 画布[{p.page_name}] 测试点完成（{cnt} 条）')
             except Exception as e:
+                quota = _is_quota_error(e)
+                msg = _quota_error_message(e) if quota else str(e)
                 logger.error(f'画布[{p.page_name}] 测试点生成失败: {e}')
                 self._log(f'  ✗ 画布[{p.page_name}] 测试点生成失败: {e}')
-                p.mark_stage(3, status='failed', error=str(e))
+                p.mark_stage(3, status='failed', error=msg)
                 p.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                failed_pages.append((p, 'quota_exceeded' if quota else str(e)[:200]))
+                if quota:
+                    quota_msg = msg
+                    break
                 continue
-        # 维护全局合并视图
-        self.prototype.final_testpoints_json = self._merge_page_testpoints()
-        self.prototype.status = 'testpoints_ready'
-        self.prototype.current_stage = 3
-        self.prototype.save()
-        self._advance_selected_pages(3)
-        self._log(f'第一段（画布级）完成！共覆盖 {len(pages)} 个画布，全局合并 {len(json.loads(self.prototype.final_testpoints_json or "[]"))} 测试点。')
-        return {'final_testpoints': len(json.loads(self.prototype.final_testpoints_json or '[]')), 'phase': 1}
+        # 收口（并行安全）：任务级锁内 refresh + 重算全局视图，避免与并行画布线程互相覆盖。
+        # ⚠️ 0 条测试点 / 额度不足绝不允许落到 testpoints_ready（旧行为会写 [] 却标"已就绪"）。
+        settle = self._settle_stage3('testpoints', ok_pages, quota_msg=quota_msg)
+        merged_count = settle['count']
+        if settle['deferred']:
+            # 还有别的画布在跑：本批产物已落库，状态交给最后一个收口者
+            self._advance_selected_pages(3, pages=ok_pages)
+            return {'final_testpoints': merged_count, 'phase': 1, 'deferred': True,
+                    'failed_pages': [_p.page_name for _p, _r in failed_pages]}
+        if settle['status'] == 'failed':
+            fail_msg = self.prototype.error_message or '测试点生成为空'
+            ok_ids = {_p.id for _p in ok_pages}
+            rest = [_p for _p in pages if _p.id not in ok_ids]
+            self._advance_selected_pages(3, status='failed', error=fail_msg, pages=rest)
+            self._log(f'第一段（画布级）失败：{fail_msg}')
+            return {'final_testpoints': merged_count, 'phase': 1,
+                    'error': 'quota_exceeded' if quota_msg else 'no_testpoints',
+                    'failed_pages': [_p.page_name for _p, _r in failed_pages]}
+        # 只把真正成功的画布推进到 done，避免覆盖上面 mark_stage(failed) 的结果
+        self._advance_selected_pages(3, pages=ok_pages)
+        self._log(f'第一段（画布级）完成！成功 {len(ok_pages)}/{len(pages)} 个画布，全局合并 {merged_count} 测试点。')
+        if failed_pages:
+            self._log('未产出测试点的画布：'
+                      + '、'.join(f'{_p.page_name}({_r})' for _p, _r in failed_pages))
+        return {'final_testpoints': merged_count, 'phase': 1,
+                'failed_pages': [_p.page_name for _p, _r in failed_pages]}
 
     def run_design_phase2_for_selection(self):
         """A2-c：按当前选中画布子集，逐个画布独立生成用例，写各画布 page_testcases_json；
@@ -3229,6 +3652,8 @@ class ModaoWorkflow:
         if not pages:
             self._log('没有可选画布，用例生成中止')
             return {'testcases': 0, 'phase': 2}
+        ok_pages, failed_pages, skipped_pages = [], [], []
+        quota_msg = ''
         for p in pages:
             # 终止检查点：用户可在阶段3第二段中途停止，已生成用例的画布保留
             pid = getattr(self.prototype, 'id', None)
@@ -3243,37 +3668,64 @@ class ModaoWorkflow:
                 return {'testcases': len(cases), 'phase': 2, 'terminated': True}
             if not (p.page_testpoints_json or '').strip() or p.page_testpoints_json.strip() in ('[]', '{}'):
                 self._log(f'  画布[{p.page_name}] 暂无测试点，跳过')
+                skipped_pages.append(p)
                 continue
             self._log(f'  ▶ 画布[{p.page_name}] 用例生成...')
             try:
-                self.run_design_phase2(page=p)
+                res = self.run_design_phase2(page=p)
+                if isinstance(res, dict) and (res.get('error') or res.get('quality') == 'failed'):
+                    reason = res.get('error') or 'quality_blocked'
+                    failed_pages.append((p, reason))
+                    self._log(f'  ✗ 画布[{p.page_name}] 用例未产出：{reason}')
+                    if reason == 'quota_exceeded':
+                        quota_msg = p.error_message or _quota_error_message(reason)
+                        break
+                    continue
+                ok_pages.append(p)
                 self._log(f'  ✔ 画布[{p.page_name}] 用例完成')
             except Exception as e:
+                quota = _is_quota_error(e)
+                msg = _quota_error_message(e) if quota else str(e)
                 logger.error(f'画布[{p.page_name}] 用例生成失败: {e}')
                 self._log(f'  ✗ 画布[{p.page_name}] 用例生成失败: {e}')
-                p.mark_stage(4, status='failed', error=str(e))
+                p.mark_stage(4, status='failed', error=msg)
                 p.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                failed_pages.append((p, 'quota_exceeded' if quota else str(e)[:200]))
+                if quota:
+                    quota_msg = msg
+                    break
                 continue
-        # 维护全局合并视图
-        cases, smoke = self._merge_page_testcases()
-        self.prototype.testcases_json = json.dumps(cases, ensure_ascii=False)
-        self.prototype.smoke_json = json.dumps(smoke, ensure_ascii=False) if smoke else self.prototype.smoke_json
-        # 自愈闭环(P0)：聚合各画布 AI 原始快照为任务级快照（此时人工尚未编辑，内容即 AI 首版）
-        ai_agg = []
-        for _p in pages:
-            try:
-                _ai = json.loads(_p.page_ai_testcases_json or '[]')
-            except Exception:
-                _ai = []
-            if isinstance(_ai, list):
-                ai_agg.extend(_ai)
-        self.prototype.ai_testcases_json = json.dumps(ai_agg, ensure_ascii=False)
-        self.prototype.status = 'done'
-        self.prototype.current_stage = 3
-        self.prototype.save()
-        self._advance_selected_pages(4)
-        self._log(f'第二段（画布级）完成！共 {len(cases)} 条用例。可分别/一起采纳。')
-        return {'testcases': len(cases), 'phase': 2}
+        # 收口（并行安全）：任务级锁内 refresh + 重算，避免与并行画布线程互相覆盖。
+        # ⚠️ 0 条用例 / 额度不足绝不允许落到 status='done'。
+        settle = self._settle_stage3('cases', ok_pages, quota_msg=quota_msg)
+        case_count = settle['count']
+        if settle['deferred']:
+            self._advance_selected_pages(4, pages=ok_pages)
+            return {'testcases': case_count, 'phase': 2, 'deferred': True,
+                    'failed_pages': [_p.page_name for _p, _r in failed_pages]}
+        if settle['status'] == 'failed':
+            fail_msg = self.prototype.error_message or '用例生成为空（0 条）'
+            if skipped_pages and not failed_pages:
+                # 全部画布都没测试点可生成 → 给更准确的指引，而不是笼统的"模型没输出"
+                fail_msg = ('没有可用于生成用例的测试点：'
+                            + '、'.join(_p.page_name for _p in skipped_pages[:8])
+                            + '。请先完成第一段测试点生成。')
+                self.prototype.error_message = fail_msg
+                self.prototype.save(update_fields=['error_message'])
+            ok_ids = {_p.id for _p in ok_pages}
+            rest = [_p for _p in pages if _p.id not in ok_ids]
+            self._advance_selected_pages(4, status='failed', error=fail_msg, pages=rest)
+            self._log(f'第二段（画布级）失败：{fail_msg}')
+            return {'testcases': 0, 'phase': 2,
+                    'error': 'quota_exceeded' if quota_msg else 'no_testcases',
+                    'failed_pages': [_p.page_name for _p, _r in failed_pages]}
+        self._advance_selected_pages(4, pages=ok_pages)
+        self._log(f'第二段（画布级）完成！共 {case_count} 条用例。可分别/一起采纳。')
+        if failed_pages:
+            self._log('未产出用例的画布：'
+                      + '、'.join(f'{_p.page_name}({_r})' for _p, _r in failed_pages))
+        return {'testcases': case_count, 'phase': 2,
+                'failed_pages': [_p.page_name for _p, _r in failed_pages]}
 
     # ---------- A2-c 采纳与汇总 ----------
     def set_pages_approved(self, page_ids=None, approve_all_selected=False):
@@ -3406,6 +3858,13 @@ class ModaoWorkflow:
         """
         self.prototype.status = 'designing'
         self.prototype.save(update_fields=['status'])
+        # 归因元数据（2026-11-16）：把「谁在生成、用哪个模型、什么温度、提示词版本」
+        # 记进工作日志。产物之间出现差异时先看这一行，避免把模型/配置变更误判成代码 bug。
+        self._log(
+            f'[GEN_META] prompt_version={MODAO_DESIGN_PROMPT_VERSION} '
+            f'analyzer={getattr(self.analyzer_config, "model_name", "") or "-"} '
+            f'writer={getattr(self.writer_config, "model_name", "") or "-"} '
+            f'temperature=0 scope={"canvas:" + page.page_name if page is not None else "all-selected"}')
         summary_is_fallback = False
         if page is not None:
             summary_text = page.page_summary or ''
@@ -3509,17 +3968,62 @@ class ModaoWorkflow:
             module_skeleton = 'modules:\n  - name: <待补充：基于需求摘要自行识别全部业务模块，逐个列出>'
         split_prompt = render_prompt(
             P1_MODULE_SPLIT,
-            requirement_yaml=summary_text,
+            requirement_yaml=self._bounded_summary(summary_text),
             expected_module_list=expected_module_list,
             module_skeleton=module_skeleton,
         ) + self._kb_suffix(query_hint=summary_text[:500] if summary_text else '')
         split_out, split_yaml, modules, missing_modules = '', {}, [], []
+        split_finish = None  # 最近一次拆分的 finish_reason，用于区分「YAML 非法」与「输出被截断」
+
+        def _split_once(prompt_text, budget):
+            """调用一次模块拆分，返回 (content, finish_reason)。
+
+            ⚠️ 2026-11-13（proto=100 事故）：analyzer 换成推理模型后，思考与正文共用 max_tokens 预算，
+            实测出现「思考烧满 6000 → content 为空 → 兜底返回思考草稿」的情况；旧代码不读 finish_reason，
+            于是把截断误报成「YAML 引号非法」。这里显式取 meta，截断时才可能被识别并重试。
+            """
+            meta = self._llm(self.analyzer_config, prompt_text, max_tokens=budget,
+                             temperature=0, timeout=600, return_meta=True, label='P1 模块拆分')
+            if isinstance(meta, dict):
+                return (meta.get('content') or ''), meta.get('finish_reason')
+            return (meta or ''), None
+
+        def _parse_split(out):
+            parsed = _parse_yaml(_extract_block(out or '', 'yaml')) or {}
+            return parsed, (parsed.get('modules', []) if isinstance(parsed, dict) else [])
+
+        def _llm_meta(prompt_text, budget, retry_budget=None, label=''):
+            """带截断检测的 analyzer 调用：finish_reason=length 时提高预算重试一次。
+
+            ⚠️ 2026-11-13：analyzer 曾配成推理模型（deepseek-flash），思考与正文共用
+            max_tokens，实测 P6/P7 有 80% 调用被截断后只剩半份 JSON/YAML，解析失败即降级，
+            表现为「测试点从 18 条掉到 9 条」这类静默质量损失。截断必须提预算重试，
+            而不是解析失败就降级。
+            """
+            meta = self._llm(self.analyzer_config, prompt_text, max_tokens=budget,
+                             temperature=0, return_meta=True, label=label)
+            out = meta.get('content', '') if isinstance(meta, dict) else (meta or '')
+            reason = meta.get('finish_reason') if isinstance(meta, dict) else None
+            if reason == 'length' and retry_budget and retry_budget > budget:
+                self._log(f'  {label} 输出被 max_tokens 截断（finish_reason=length），'
+                          f'提高上限 {budget}→{retry_budget} 重试...')
+                meta = self._llm(self.analyzer_config, prompt_text, max_tokens=retry_budget,
+                                 temperature=0, return_meta=True)
+                out = meta.get('content', '') if isinstance(meta, dict) else (meta or '')
+                reason = meta.get('finish_reason') if isinstance(meta, dict) else None
+            return out, reason
+
         if expected_names:
             # 整列 LLM 拆分（单次）。覆盖交由下方「单模块聚焦」安全网保证——
             # 实测整列重试仍会在长文本中被主要模块淹没而漏拆次要模块，不可依赖。
-            split_out = self._llm(self.analyzer_config, split_prompt, max_tokens=6000, temperature=0, timeout=600)
-            split_yaml = _parse_yaml(_extract_block(split_out, 'yaml')) or {}
-            modules = split_yaml.get('modules', []) if isinstance(split_yaml, dict) else []
+            split_out, split_finish = _split_once(split_prompt, 6000)
+            split_yaml, modules = _parse_split(split_out)
+            if (not modules) and split_finish == 'length':
+                # 思考吃满预算、YAML 根本没写出来：提高预算重试一次（推理模型 low 档思考量约为 1/3）
+                self._log('模块拆分输出被 max_tokens 截断（finish_reason=length，疑似推理模型把预算用于思考），'
+                          '提高上限重试一次...')
+                split_out, split_finish = _split_once(split_prompt, 16000)
+                split_yaml, modules = _parse_split(split_out)
             actual_names = [m.get('name', '').strip() for m in modules if isinstance(m, dict) and m.get('name')]
             missing_modules = [
                 name for name in expected_names
@@ -3555,9 +4059,13 @@ class ModaoWorkflow:
                         '本次输出的 modules 列表必须包含它们（模块名称保持与下列名称一致，不得改名或合并省略）：'
                         + '、'.join(missing_modules)
                     )
-                split_out = self._llm(self.analyzer_config, prompt, max_tokens=6000, temperature=0)
-                split_yaml = _parse_yaml(_extract_block(split_out, 'yaml')) or {}
-                modules = split_yaml.get('modules', []) if isinstance(split_yaml, dict) else []
+                split_out, split_finish = _split_once(prompt, 6000)
+                split_yaml, modules = _parse_split(split_out)
+                if (not modules) and split_finish == 'length':
+                    self._log('模块拆分输出被 max_tokens 截断（finish_reason=length，疑似推理模型把预算用于思考），'
+                              '提高上限重试一次...')
+                    split_out, split_finish = _split_once(prompt, 16000)
+                    split_yaml, modules = _parse_split(split_out)
                 actual_names = [m.get('name', '').strip() for m in modules if isinstance(m, dict) and m.get('name')]
                 missing_modules = [
                     name for name in expected_names
@@ -3569,13 +4077,21 @@ class ModaoWorkflow:
                     self._log('模块覆盖校验：拆分遗漏 ' + '、'.join(missing_modules) + '，自动补全重试一次...')
         # 解析保险：模型明明产出了可观内容，却解析出 0 个模块 → 判定为「解析失败」，
         # 显式报错而非静默按 0 条继续（静默 0 会让下游 0 测试点/0 用例，且日志仍显示“完成”）。
-        if (not modules) and split_out and len(split_out) > 200 and 'modules' in split_out:
+        # ⚠️ 2026-11-13：区分「截断」与「YAML 非法」，前者是推理模型烧光预算（content 为空），
+        # 报“引号非法”会把人引到错误方向（proto=100 实际就是截断）。
+        if (not modules) and (len(split_out or '') > 200 or split_finish == 'length'):
             self.prototype.module_split = split_out
             self.prototype.status = 'failed'
-            self.prototype.error_message = (
-                '模块拆分结果解析失败：模型已产出内容，但无法解析为有效模块列表'
-                '（常见原因为 YAML 非法，如字符串引号半包裹）。请检查原始输出后重试。'
-            )
+            if split_finish == 'length':
+                self.prototype.error_message = (
+                    '模块拆分输出被截断：模型把 max_tokens 全部用于推理内容，未写出 YAML'
+                    '（finish_reason=length）。请将 analyzer 换为非推理模型、或调大 max_tokens 后重试。'
+                )
+            else:
+                self.prototype.error_message = (
+                    '模块拆分结果解析失败：模型已产出内容，但无法解析为有效模块列表'
+                    '（常见原因为 YAML 非法，如字符串引号半包裹）。请检查原始输出后重试。'
+                )
             self.prototype.save(update_fields=['module_split', 'status', 'error_message'])
             self._log(self.prototype.error_message)
             return {'modules': 0, 'final_testpoints': 0,
@@ -3646,6 +4162,7 @@ class ModaoWorkflow:
         all_risks = []
         all_pci = []
         dedup_audit = []
+        module_failures = []    # [(模块名, 失败原因)]：用于「0 条测试点」时给出可读原因
 
         for idx, mod in enumerate(modules, 1):
             mod_name = mod.get('name', '未命名模块')
@@ -3658,12 +4175,16 @@ class ModaoWorkflow:
                 if isinstance(mod_features, list) and mod_features:
                     feature_count_hint = (
                         f'\n\n【覆盖要求】本模块有 {len(mod_features)} 个新增/变更功能点（features），你必须覆盖这些功能点。'
-                        f'此外还需覆盖：① 该模块修改后可能影响的老功能回归验证；② 跨模块联动影响。'
+                        f'此外还需覆盖跨模块联动影响。回归验证按需生成：仅当 features 触及新旧功能共享的逻辑'
+                        f'（同一列表/分组/顺序、同一状态机、同一刷新机制、历史数据初始化）时，'
+                        f'才生成写明具体回归对象的回归测试点；纯新增独立功能不得生成泛化的「老功能回归」条目。'
                         f'模块 features 列表：\n{chr(10).join("- " + str(f) for f in mod_features)}'
-                        f'\n请确保生成的 test_points 涵盖功能测试 + 回归验证 + 联动场景，不要生成脱离本模块具体场景的通用模板。'
+                        f'\n请确保生成的 test_points 涵盖功能测试 + 按需回归 + 联动场景，不要生成脱离本模块具体场景的通用模板。'
                     )
                 # 注入对应原型的页面 text（按模块名模糊匹配），让 LLM 看到便签/批注等具体需求
                 page_text_hint = self._match_page_text_for_module(mod_name, mod, page_names)
+                # 历史缺陷注入（禅道bug反馈闭环，2026-11-17）：开关/召回为空时返回空串
+                defect_hint = self._defect_hint_for_module(mod_name, mod_features)
                 # 方案3：P2 自动分批。若本模块 fused 条目过多，拆成多批分别生成测试点再合并，
                 # 避免单次 max_tokens=6000 装不下导致 LLM 聚焦主流程、静默丢弃删除/添加等子功能。
                 fused_rel = self._fused_entries_for_module(mod_name, page_names)
@@ -3682,8 +4203,17 @@ class ModaoWorkflow:
                                 for j, r in enumerate(batch, 1)
                             )
                         )
-                        batch_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + feature_count_hint + batch_hint + self._kb_suffix(query_hint=mod_name)
-                        tp_out = self._llm(self.analyzer_config, batch_prompt, max_tokens=6000, temperature=0)
+                        # 完整知识库只给第 1 批，后续批次只带最相关的精简片段：
+                        # 同模块每批各带 12000 字符 = 把同一份背景重复买 N 次
+                        # 注意 bi 是 1-based（enumerate(batches, 1)），首批判定必须是 bi == 1，
+                        # 写成 bi == 0 会永远为假 → 首批也只注入 2500 字符精简片段。
+                        kb_budget = KB_SUFFIX_MAX_CHARS if bi == 1 else KB_FOLLOWUP_MAX_CHARS
+                        batch_prompt = (render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx)
+                                        + feature_count_hint + batch_hint + defect_hint
+                                        + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features),
+                                                          max_chars=kb_budget))
+                        tp_out = self._llm(self.analyzer_config, batch_prompt, max_tokens=6000,
+                                           temperature=0, label=f'模块[{mod_name}] P2 第{bi}批')
                         tp_yaml = _parse_yaml(_extract_block(tp_out, 'yaml')) or {}
                         batch_tps = tp_yaml.get('test_points', []) if isinstance(tp_yaml, dict) else []
                         batch_tps = [t for t in batch_tps if isinstance(t, dict)]
@@ -3691,8 +4221,9 @@ class ModaoWorkflow:
                         self._log(f'  模块[{mod_name}] 第{bi}批（{len(batch)}条fused）生成 {len(batch_tps)} 条测试点')
                     self._log(f'  模块[{mod_name}] 分批生成汇总：{len(draft_tps)} 条测试点（{len(fused_rel)}条fused / 每批{batch_size}条）')
                 else:
-                    tp_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + feature_count_hint + page_text_hint + self._kb_suffix(query_hint=mod_name)
-                    tp_out = self._llm(self.analyzer_config, tp_prompt, max_tokens=6000, temperature=0)
+                    tp_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + feature_count_hint + page_text_hint + defect_hint + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features))
+                    tp_out = self._llm(self.analyzer_config, tp_prompt, max_tokens=6000,
+                                       temperature=0, label=f'模块[{mod_name}] P2')
                     tp_yaml = _parse_yaml(_extract_block(tp_out, 'yaml')) or {}
                     draft_tps = tp_yaml.get('test_points', []) if isinstance(tp_yaml, dict) else []
                     self._log(f'  模块[{mod_name}] 基础测试点生成：{len(draft_tps)} 条')
@@ -3774,27 +4305,33 @@ class ModaoWorkflow:
                         '禁止就同一问题再生成 PCI，不得出现在 pci_list 中）：\n'
                         + '\n'.join(clarified_qa)
                     )
+                # 只注入本模块相关需求（而非全量原文）：P6 在模块循环里，全量注入会被放大 N 倍
+                pci_requirement = self._module_requirement_text(
+                    mod_name, mod, page_names, summary_text)
+                self._log(f'  模块[{mod_name}] P6 需求输入 {len(pci_requirement)} 字符')
                 pci_prompt = render_prompt(P6_PCI_IDENTIFY,
                                            test_points_json=json.dumps(draft_tps, ensure_ascii=False),
-                                           requirement_text=self._source_text(page_names),
+                                           requirement_text=pci_requirement,
                                            stage2_issues=stage2_text,
                                            cross_module_impact=cross_module_impact or '无（该模块未分析出跨模块影响）',
                                            converged_conclusions=(
                                                json.dumps(converged, ensure_ascii=False) if converged else '无'
                                            ))
-                pci_out = self._llm(self.analyzer_config, pci_prompt, max_tokens=6000, temperature=0)
+                # 截断优先于格式修复：finish_reason=length 时输出本身就是半份 JSON，
+                # 直接按格式问题重试只会再撞一次上限，必须先提预算。
+                pci_out, _pci_finish = _llm_meta(pci_prompt, 6000, 16000, label=f'模块[{mod_name}] P6')
                 pci_json = _parse_json(_extract_block(pci_out, 'json')) or {}
                 if not pci_json:
                     pci_json = _parse_yaml(_extract_block(pci_out, 'yaml')) or {}
                 if not pci_json:
-                    logger.warning(f'模块[{mod_name}] P6 JSON 解析失败，自动重试一次...')
+                    logger.warning(f'模块[{mod_name}] P6 JSON 解析失败（finish_reason={_pci_finish}），自动重试一次...')
                     self._log(f'  模块[{mod_name}] P6 输出解析失败，自动重试...')
                     repair_prompt = (
                         pci_prompt
                         + '\n\n【格式校验反馈】你上一次输出的 JSON 无法解析（可能混入解释文字、被截断或缺少 pci_list）。'
                         '请重新输出完整 JSON，严格按模板结构，只输出 JSON 本身，不要任何前言或结尾说明。'
                     )
-                    pci_out = self._llm(self.analyzer_config, repair_prompt, max_tokens=6000, temperature=0)
+                    pci_out = self._llm(self.analyzer_config, repair_prompt, max_tokens=16000, temperature=0)
                     pci_json = _parse_json(_extract_block(pci_out, 'json')) or {}
                     if not pci_json:
                         pci_json = _parse_yaml(_extract_block(pci_out, 'yaml')) or {}
@@ -3839,7 +4376,7 @@ class ModaoWorkflow:
                     pci_blocked_scenarios=json.dumps(
                         [p for p in pci_json.get('pci_list', [])], ensure_ascii=False),
                 )
-                merge_out = self._llm(self.analyzer_config, merge_prompt, max_tokens=8000, temperature=0)
+                merge_out, _merge_finish = _llm_meta(merge_prompt, 8000, 16000, label=f'模块[{mod_name}] P7')
                 merge_json = _parse_json(_extract_block(merge_out, 'json')) or {}
                 # 兼容部分模型返回 YAML 而非 JSON 的情况
                 if not merge_json:
@@ -3861,6 +4398,8 @@ class ModaoWorkflow:
                     dedup_audit.append({
                         'stage': 'p7_fallback', 'module': mod_name,
                         'reason': 'parse_failed' if parse_failed else 'empty_testpoints',
+                        'finish_reason': _merge_finish,
+                        'truncated': _merge_finish == 'length',
                         'input_count': len(deduped),
                         'raw_len': len(merge_out or ''),
                         'raw_head': (merge_out or '')[:200],
@@ -3877,7 +4416,44 @@ class ModaoWorkflow:
             except Exception as e:
                 logger.error(f'模块[{mod_name}] 测试点合并失败: {e}')
                 self._log(f'  模块[{mod_name}] 失败: {e}')
+                module_failures.append((mod_name, str(e)[:200]))
+                # 额度不足（402 / insufficient balance）是硬错误：继续跑只会让剩余每个模块
+                # 各失败一次（每个都要发 4~6 次 LLM 请求），把额度雪崩式烧完且必然 0 产物。
+                if _is_quota_error(e):
+                    msg = _quota_error_message(e)
+                    self._log(f'  ⛔ {msg}')
+                    if page is not None:
+                        # 画布级：只标本画布失败，任务级状态由 run_design_phase1_for_selection 统一收口
+                        page.mark_stage(3, status='failed', error=msg)
+                        page.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                        return {'modules': len(modules), 'final_testpoints': 0,
+                                'error': 'quota_exceeded', 'page_name': page.page_name, 'phase': 1}
+                    self.prototype.status = 'failed'
+                    self.prototype.error_message = msg
+                    self.prototype.save(update_fields=['status', 'error_message'])
+                    return {'modules': len(modules), 'final_testpoints': 0,
+                            'error': 'quota_exceeded', 'phase': 1}
                 continue
+
+        # ⚠️ 2026-11-24 空产物守卫：全部模块都失败／模型一条测试点都没给出时，
+        # 旧行为仍会写 page_testpoints_json='[]' + mark_stage(3, done)，把「0 条」当成功，
+        # 上层再标 testpoints_ready，用户完全看不出异常。这里显式判失败。
+        if not all_final_tps:
+            if module_failures:
+                reasons = '；'.join(f'{_n}: {_r}' for _n, _r in module_failures[:6])
+                msg = f'测试点生成为空（0 条），已判定失败而非完成。失败模块：{reasons}'
+            else:
+                msg = '测试点生成为空（0 条），模型未返回任何测试点，已判定失败而非完成。'
+            self._log(msg)
+            if page is not None:
+                page.mark_stage(3, status='failed', error=msg)
+                page.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                return {'modules': len(modules), 'final_testpoints': 0,
+                        'error': 'no_testpoints', 'page_name': page.page_name, 'phase': 1}
+            self.prototype.status = 'failed'
+            self.prototype.error_message = msg
+            self.prototype.save(update_fields=['status', 'error_message'])
+            return {'modules': len(modules), 'final_testpoints': 0, 'error': 'no_testpoints', 'phase': 1}
 
         # P7 合并后全局二次去重：消除各模块合并可能 reintroduce 的近重复
         # 按 module 分组去重，仅消同模块内的近重复，避免跨模块同功能被误删
@@ -4286,11 +4862,18 @@ class ModaoWorkflow:
         except Exception:
             all_final_tps = []
         if not all_final_tps:
-            self.prototype.status = 'failed'
-            self.prototype.error_message = '没有可用的测试点，请先运行第一段生成测试点'
-            self.prototype.save(update_fields=['status', 'error_message'])
+            msg = '没有可用的测试点，请先运行第一段生成测试点'
+            if page is not None:
+                # 画布级：只标该画布失败，不能把整个任务改成 failed（其它画布可能已成功）
+                page.mark_stage(4, status='failed', error=msg)
+                page.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+            else:
+                self.prototype.status = 'failed'
+                self.prototype.error_message = msg
+                self.prototype.save(update_fields=['status', 'error_message'])
             self._log('第二段中止：测试点为空')
-            return {'testcases': 0, 'error': 'no_testpoints'}
+            return {'testcases': 0, 'error': 'no_testpoints',
+                    'page_name': getattr(page, 'page_name', None)}
 
         # 重新解析模块拆分，供用例生成提供 module_context
         if page is not None:
@@ -4311,6 +4894,7 @@ class ModaoWorkflow:
         # 3.4 用例生成（按模块批量，模块内再按 CASE_BATCH_SIZE 拆批，避免 max_tokens 截断残缺）
         CASE_BATCH_SIZE = 12  # 单批测试点上限（线上实测单模块 p95=30，12 为安全余量与调用次数的甜点）
         module_testcases = []
+        case_failures = []      # [(模块名, 失败原因)]：用于「0 条用例」时给出可读原因
         for mod_name, final_tps in tps_by_mod.items():
             if not final_tps:
                 continue
@@ -4330,12 +4914,15 @@ class ModaoWorkflow:
                                   + "\n\n### 附加指令\n请为上面列出的【每一条】最终测试点生成一条结构化测试用例，"
                                     "以 YAML 列表返回，列表项为 `testcase:` 字典（字段同 p3 输出规范）。"
                                     "每条用例必须额外携带 `testpoint` 字段，值为该用例来源测试点的 title（原样照抄，便于追溯）。"
-                                  + self._kb_suffix(query_hint=mod_name))
+                                  + self._kb_suffix(
+                                      query_hint=self._kb_hint(mod_name, mod.get('features')),
+                                      max_chars=KB_SUFFIX_MAX_CHARS if bi == 0 else KB_FOLLOWUP_MAX_CHARS))
                     if confirmed_ctx:
                         case_prompt += (
                             "\n\n### 已确认的待确认问题答案与风险处置结论（人工已确认，请务必作为用例设计依据）\n"
                             + confirmed_ctx)
-                    meta = self._llm(self.writer_config, case_prompt, max_tokens=16000, temperature=0, return_meta=True)
+                    meta = self._llm(self.writer_config, case_prompt, max_tokens=16000, temperature=0,
+                                     return_meta=True, label=f'模块[{mod_name}] P3 第{bi + 1}批')
                     case_out = meta.get('content', '') if isinstance(meta, dict) else meta
                     finish_reason = meta.get('finish_reason') if isinstance(meta, dict) else None
                     if finish_reason == 'length':
@@ -4364,12 +4951,45 @@ class ModaoWorkflow:
             except Exception as e:
                 logger.error(f'模块[{mod_name}] 用例生成失败: {e}')
                 self._log(f'  模块[{mod_name}] 用例生成失败: {e}')
+                case_failures.append((mod_name, str(e)[:200]))
+                # 额度不足：剩余模块必然同样失败，立刻中止（旧行为会逐个模块各烧几次请求）
+                if _is_quota_error(e):
+                    msg = _quota_error_message(e)
+                    if page is not None:
+                        page.mark_stage(4, status='failed', error=msg)
+                        page.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+                    else:
+                        self.prototype.status = 'failed'
+                        self.prototype.error_message = msg
+                        self.prototype.save(update_fields=['status', 'error_message'])
+                    self._log(f'  ⛔ {msg}')
+                    return {'final_testpoints': len(all_final_tps), 'testcases': 0,
+                            'error': 'quota_exceeded', 'page_name': getattr(page, 'page_name', None),
+                            'phase': 2}
                 continue
 
         # 汇总全部用例
         all_cases = []
         for _, cases in module_testcases:
             all_cases.extend(cases)
+        # ⚠️ 2026-11-24 空产物守卫：所有模块都失败（旧行为 continue 到底）→ 后面仍会走
+        # mark_stage(4, done) + status='done'，把「0 条用例」当成功。这里显式判失败。
+        if not all_cases:
+            if case_failures:
+                reasons = '；'.join(f'{_n}: {_r}' for _n, _r in case_failures[:6])
+                msg = f'用例生成为空（0 条），已判定失败而非完成。失败模块：{reasons}'
+            else:
+                msg = '用例生成为空（0 条），模型未返回任何用例，已判定失败而非完成。'
+            if page is not None:
+                page.mark_stage(4, status='failed', error=msg)
+                page.save(update_fields=['current_stage', 'stage_status', 'error_message'])
+            else:
+                self.prototype.status = 'failed'
+                self.prototype.error_message = msg
+                self.prototype.save(update_fields=['status', 'error_message'])
+            self._log(msg)
+            return {'final_testpoints': len(all_final_tps), 'testcases': 0,
+                    'error': 'no_testcases', 'page_name': getattr(page, 'page_name', None), 'phase': 2}
         # 用例归一化：统一为扁平结构（解包 {module, testcase:{...}}），
         # 并给缺失操作步骤的用例补兜底步骤，避免入库后出现「无步骤用例」。
         flat_cases = []

@@ -102,32 +102,152 @@ def _canonical_module_name(raw, proto=None, project=None):
 import datetime as _dt
 _CONTAINER_START_TIME = _dt.datetime.now()
 
-def _recover_stale_designing(proto, timeout_minutes=30):
-    """自动回收卡死的 designing 状态。
+# ---------- 运行锁（Redis 实现，2026-11-24）----------
+# 背景（生产 proto 100，2026-11-13）：modao_design 的并发保护写成
+# `if proto.status in (...) and not page_ids`，画布级请求（page_ids 非空）完全不受拦截，
+# 于是每点一次就新起一条守护线程，互不知情。实测该任务：
+#   · 27 次「第一段」启动中有 25 次与在跑线程重叠，最大 7 条并行；
+#   · 单画布「接收方收到的邀请」被连续启动 5 次（13:09/13:15/13:19/13:26 四条线程同时跑）；
+#   · 估算 480+ 次模型调用里约 1/3 是重复废调用，产物还互相覆盖（全局合并条数 115→113 倒退）。
+# 修复分两层：
+#   · 画布级（proto_id + page_id）：同一画布重复提交 → 409 + 明确文案（含已运行时长）；
+#     不同画布仍可并行（"逐画布补跑"的用户预期不受影响）；
+#   · 任务级：全量/选中联合运行会遍历所有画布，此时再单独跑某个画布 = 同一批画布重复处理；
+#     modao_struct / modao_clarify 早期连 status 判断都没有，任务级连点会起多条线程各跑一遍全部画布。
+# 实现从「进程内 dict」改为 **Redis（hash + Lua）**：
+#   多 worker / 多副本下 ① 同一画布只能一条线程；② 僵尸判定依赖的「无锁 = 线程已死」才依然成立。
+# Redis 不可用时 modao_runlock 自动回落到进程内锁（行为等价于旧实现），不会因此报错。
+from apps.requirement_analysis.modao_runlock import (
+    acquire_page_runs as _acquire_page_runs,
+    acquire_proto_run as _acquire_proto_run,
+    release_page_runs as _release_page_runs,
+    release_proto_run as _release_proto_run,
+    release_runs as _release_runs,
+    running_page_runs as _running_page_runs,
+    running_proto_run as _running_proto_run,
+)
 
-    当 proto.status 为 designing 但 updated_at 距今超过 timeout_minutes 分钟时，
-    判定执行线程已死亡（OOM/容器重启/进程被杀），自动标记为 failed。
+# 「状态还写着运行中、其实已经没有线程」的判定阈值（2026-11-24）
+# 两个条件同时成立才判定，缺一不可：
+#   ① 无任何运行锁 —— 锁在视图入口同步获取，只要线程还活着锁就在；
+#      容器重启/线程崩溃后锁必然为空，所以「无锁」是最强的"线程已死"证据；
+#   ② updated_at 已停止推进 —— ModaoWorkflow._log 每写一条日志都会顺带更新 updated_at，
+#      它是这个任务的"心跳"，长时间不动说明确实没有再往下跑；
+#      留 STALE_IDLE_SECONDS 宽限，只为挡住"刚提交、锁/首条日志还没落"的毫秒级窗口。
+# 判定成立 = 任务等同于暂停，必须允许人工重跑，否则用户只能干等 detail 侧 30 分钟兜底回收。
+RUNNING_STATUSES = ('extracting', 'structuring', 'clarifying', 'designing')
+STALE_IDLE_SECONDS = 120
 
-    安全保护：如果 proto.updated_at 早于容器进程启动时间，说明是重启后遗留状态，
-    不判定为超时（任务可能尚未被重新触发）。
+
+def _fmt_elapsed(sec):
+    mins, secs = divmod(int(sec or 0), 60)
+    return '%d 分 %02d 秒' % (mins, secs)
+
+
+def _lock_run_or_409(request, proto, action, page_ids):
+    """统一并发锁入口：任务级与画布级互斥，画布之间可并行。
+
+    返回 ``(keys, error_response)``；keys 必须在 job 的 finally 里交给 ``_release_runs``。
+    """
+    force = bool(request.data.get('force_run')) if hasattr(request, 'data') else False
+
+    if page_ids:
+        # 画布级：任务级全量在跑时拒绝（全量已经覆盖这些画布，再跑就是重复消耗）
+        running_proto = _running_proto_run(proto.pk)
+        if running_proto and not force:
+            return [], Response({
+                'detail': '该任务正在全量生成中（%s，动作 %s），本次未启动。'
+                          '全量运行已覆盖所有画布，单独再跑同一批画布只会重复消耗模型额度。'
+                          '若确认原线程已中断，可勾选「强制重跑」后再提交。'
+                          % (_fmt_elapsed(running_proto['elapsed_sec']), running_proto['action'] or '-'),
+                'proto_running': running_proto,
+            }, status=http_status.HTTP_409_CONFLICT)
+
+        conflicts, keys = _acquire_page_runs(proto.pk, page_ids, action, force=force)
+        if not conflicts:
+            return keys, None
+        id_list = [c['page_id'] for c in conflicts]
+        names = {
+            p.id: f'P{p.page_no} {p.page_name or "未命名画布"}'
+            for p in proto.pages.filter(id__in=id_list)
+        }
+        parts = []
+        for c in conflicts:
+            parts.append('%s（已运行 %s）' % (
+                names.get(c['page_id'], '画布#%s' % c['page_id']),
+                _fmt_elapsed(c['elapsed_sec'])))
+        return [], Response({
+            'detail': '以下画布正在生成中，本次未启动（避免同一画布并行跑多份、重复消耗模型额度）：'
+                      + '、'.join(parts)
+                      + '。若确认原线程已中断（如容器重启），可勾选「强制重跑」后再提交。',
+            'conflicts': conflicts,
+        }, status=http_status.HTTP_409_CONFLICT)
+
+    # 任务级：已有任务级运行，或还有画布级运行在跑，都应拒绝
+    running_proto = _running_proto_run(proto.pk)
+    running_pages = _running_page_runs(proto.pk)
+    if (running_proto or running_pages) and not force:
+        if running_proto:
+            detail = ('该任务正在运行中（%s，动作 %s），请勿重复触发。'
+                      % (_fmt_elapsed(running_proto['elapsed_sec']), running_proto['action'] or '-'))
+        else:
+            names = '、'.join('P%s' % r['page_id'] for r in running_pages[:5])
+            detail = ('以下画布正在生成中（%s），全量运行会与它们重复处理同一批画布，本次未启动。'
+                      % names)
+        return [], Response({
+            'detail': detail + '若确认原线程已中断（如容器重启），可勾选「强制重跑」后再提交。',
+            'proto_running': running_proto,
+            'page_running': running_pages,
+        }, status=http_status.HTTP_409_CONFLICT)
+
+    conflict, key = _acquire_proto_run(proto.pk, action, force=force)
+    if conflict:
+        return [], Response({
+            'detail': '该任务正在运行中（%s，动作 %s），请勿重复触发。'
+                      % (_fmt_elapsed(conflict['elapsed_sec']), conflict['action'] or '-'),
+            'proto_running': conflict,
+        }, status=http_status.HTTP_409_CONFLICT)
+    return [key], None
+
+
+# `_release_runs` 由 modao_runlock 提供（画布级 key=('page', pid, page_id, token)，
+# 任务级 key=('proto', pid, token)），这里不再自己维护 key 结构。
+
+
+def _recover_stale_designing(proto):
+    """自动回收「状态还写着运行中、其实已经没有线程」的僵尸任务。
+
+    判据（2026-11-24 重构）——两条同时成立：
+      ① **无任何运行锁**：锁在视图入口同步获取，线程活着锁就在；容器重启/进程崩溃后锁必然为空；
+      ② **心跳停止 ≥ STALE_IDLE_SECONDS**：updated_at 由 ``ModaoWorkflow._log`` 在每条日志时刷新。
+
+    为什么不再用「30 分钟无更新」当唯一判据：
+      - 有锁时那套判据会误伤活着的任务（单画布一次长模型调用十几分钟很常见，期间不写日志）；
+      - 30 分钟对用户太久——僵尸期间前端 isRunning 恒为 true、按钮 disabled，
+        用户连"重跑"都点不到；而"无锁"本身已足以证明线程死了。
+
+    返回 True 表示本次确实做了回收（供 ``modao_running`` 回给前端 stale 标记）。
+    调用方：``modao_list``（批量兜底）、``modao_detail``（打开页面即回收，解除按钮禁用）、
+    ``modao_running``（提交前探测）。
     """
     from django.utils import timezone
-    if proto.status not in ('extracting', 'structuring', 'clarifying', 'designing'):
+    if proto.status not in RUNNING_STATUSES or not proto.updated_at:
         return False
-    if not proto.updated_at:
+    # 有锁 = 线程还活着：即便长时间没写日志（正处于一次长模型调用），也不能判死
+    if _running_proto_run(proto.pk) or _running_page_runs(proto.pk):
         return False
     elapsed = (timezone.now() - proto.updated_at).total_seconds()
-    if elapsed < timeout_minutes * 60:
+    if elapsed < STALE_IDLE_SECONDS:
         return False
-    # 已超时且无活跃线程 → 回收（重启前中断的线程同样按超时回收，避免永久转圈）
     wl_tail = (proto.work_log or '')[-150:]
     proto.status = 'failed'
     proto.error_message = (
-        f'任务执行超时（已超过 {timeout_minutes} 分钟无更新，'
-        f'可能因线程中断/容器重启导致）。最后日志：{wl_tail}。请重新触发该阶段。'
+        f'任务已中断（无运行线程，最近一次进度更新在 {_fmt_elapsed(elapsed)} 前）。'
+        f'通常由线程异常退出或容器重启导致，可直接重新触发该阶段。最后日志：{wl_tail}'
     )
     proto.save(update_fields=['status', 'error_message'])
-    logger.warning('[stale-recover] proto %d status %s stale %.0fs -> failed', proto.id, proto.status, elapsed)
+    logger.warning('[stale-run] proto %d 状态残留运行态、无锁且心跳停了 %.0fs，已回收为 failed',
+                   proto.id, elapsed)
     return True
 
 
@@ -946,6 +1066,42 @@ def modao_terminate(request, pk):
     return Response({'detail': '已发送终止信号，任务将很快停止'})
 
 
+@api_view(['GET'])
+def modao_running(request, pk):
+    """轻量运行状态探测：前端提交前先问一次，不依赖 3 秒轮询的滞后状态。
+
+    前端每次点「运行/重新运行」前调用（一次内存查询 + 一次 status 读取），
+    用来在**提交前**就给出「谁在跑、跑了多久」的提示，而不是等点了才吃 409。
+
+    返回：
+      - status: 任务状态字符串
+      - proto_running: 任务级（全量/选中联合）运行信息 {'action','elapsed_sec'} 或 null
+      - running_pages: 画布级运行列表 [{'page_id','action','elapsed_sec'}]
+      - can_start: 是否可以直接启动（false 时前端应提示并允许"强制启动"）
+      - status_idle_sec: 距最近一次心跳（updated_at）的秒数
+      - stale: 状态仍是运行态、但无锁且心跳已停 → 判定为已中断（等同暂停，可人工重跑）
+
+    判定 stale 时**顺手把残留状态回收成 failed**：前端 isRunning 是
+    ``['extracting','structuring','clarifying','designing'].includes(proto.status)``，
+    不回收的话按钮一直 disabled，用户根本点不到"重跑"。
+    判据与 detail 的 ``_recover_stale_designing`` 完全同源（无锁 + 心跳停），避免两处漂移。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    # 先取心跳差值：回收会 save()，auto_now 会把 updated_at 刷成当前时间，之后就量不到了
+    idle_sec = int((timezone.now() - proto.updated_at).total_seconds()) if proto.updated_at else None
+    stale = _recover_stale_designing(proto)
+    proto_running = _running_proto_run(proto.pk)
+    running_pages = _running_page_runs(proto.pk)
+    return Response({
+        'status': proto.status,
+        'proto_running': proto_running,
+        'running_pages': running_pages,
+        'status_idle_sec': idle_sec,
+        'stale': stale,
+        'can_start': not (proto_running or running_pages or proto.status in RUNNING_STATUSES),
+    })
+
+
 @api_view(['POST'])
 def modao_extract(request, pk):
     proto = get_object_or_404(ModaoPrototype, pk=pk)
@@ -985,13 +1141,28 @@ def modao_extract(request, pk):
         fusion_config = AIModelConfig.objects.filter(id=fusion_config_id).first()
     # 单画布重读：只重读指定 page_name 的画布（画布级回退到读取时使用）
     target_page_names = request.data.get('target_page_names') or []
+    # 读取会覆盖画布文本/截图（dual_fusion 还会调视觉模型），必须与生成阶段互斥：
+    # 单画布重读按 page_name 定位，这里映射成 id 后走统一的画布锁；全量读取走任务级锁。
+    target_ids = []
+    if target_page_names:
+        target_ids = list(proto.pages.filter(page_name__in=target_page_names)
+                          .values_list('id', flat=True))
+        if not target_ids:
+            return Response({'detail': '未找到要重读的画布：' + '、'.join(target_page_names[:5])},
+                            status=http_status.HTTP_400_BAD_REQUEST)
+    lock_keys, err = _lock_run_or_409(request, proto, 'extract', target_ids or None)
+    if err is not None:
+        return err
 
     def job():
-        wf = _build_wf(proto, a_id, w_id, e_id)
-        wf.run_extract(urls=raw_urls, cookies=cookies, headless=headless,
-                       source_type=proto.source_type,
-                       dual_fusion=dual_fusion, fusion_config=fusion_config,
-                       target_page_names=target_page_names)
+        try:
+            wf = _build_wf(proto, a_id, w_id, e_id)
+            wf.run_extract(urls=raw_urls, cookies=cookies, headless=headless,
+                           source_type=proto.source_type,
+                           dual_fusion=dual_fusion, fusion_config=fusion_config,
+                           target_page_names=target_page_names)
+        finally:
+            _release_runs(lock_keys)
 
     threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
     return Response({'detail': '墨刀读取已启动，请轮询状态'})
@@ -1008,9 +1179,16 @@ def modao_struct(request, pk):
     # 2026-08-31 增量：force=True 时忽略已生成摘要，对所有勾选画布强制全量重新结构化。
     force = bool(request.data.get('force'))
 
+    lock_keys, err = _lock_run_or_409(request, proto, 'struct', page_ids)
+    if err is not None:
+        return err
+
     def job():
-        wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
-        wf.run_struct(force=force)
+        try:
+            wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
+            wf.run_struct(force=force)
+        finally:
+            _release_runs(lock_keys)
 
     threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
     return Response({'detail': '需求结构化已启动'})
@@ -1072,9 +1250,16 @@ def modao_clarify(request, pk):
     # 画布级独立运行：传入 page_ids 时只对这些画布做澄清
     page_ids = request.data.get('page_ids')
 
+    lock_keys, err = _lock_run_or_409(request, proto, 'clarify', page_ids)
+    if err is not None:
+        return err
+
     def job():
-        wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
-        wf.run_clarify()
+        try:
+            wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
+            wf.run_clarify()
+        finally:
+            _release_runs(lock_keys)
 
     threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
     return Response({'detail': '需求澄清已启动'})
@@ -1087,22 +1272,69 @@ def modao_design(request, pk):
     # 画布级独立运行：传入 page_ids 时只对这些画布做测试点合并
     page_ids = request.data.get('page_ids')
     # 运行中禁止重复触发，避免并发线程重复生成（LLM 双倍消耗 + 产物互相覆盖）。
-    # 画布级独立运行（page_ids 给定）时放宽：允许在已有产物基础上补跑指定画布。
+    # 任务级（无 page_ids）：沿用 status 守卫。
+    # 画布级（page_ids 给定）：status 守卫会让"画布 A 跑着、补跑画布 B"也失败，
+    # 所以改为 _lock_pages_or_409 的**按画布加锁**——同一画布重复提交 409，不同画布仍可并行。
+    # （2026-11-24：此前这里是 `and not page_ids` 直接放行，导致同一画布被 4~7 条线程并行跑，
+    #   实测记录见本文件「运行锁」注释块。）
     if proto.status in ('extracting', 'structuring', 'clarifying', 'designing') and not page_ids:
         return Response(
             {'detail': f'任务正在运行中（{proto.status}），请勿重复触发'},
             status=400,
         )
+    lock_keys, err = _lock_run_or_409(request, proto, 'design', page_ids)
+    if err is not None:
+        return err
     a_id, w_id, e_id = (request.data.get('analyzer_config_id'),
                         request.data.get('writer_config_id'),
                         request.data.get('embedder_config_id'))
 
     def job():
-        wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
-        wf.run_design_phase1_for_selection()
+        try:
+            wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
+            # 禅道缺陷增量同步（2026-11-17，画布级召回注入的数据底座）：
+            # 增量秒级完成；失败仅记日志并降级为上次库，不阻塞生成
+            try:
+                from apps.zentao.defect_sync import sync_defects_for_task
+                sync_res = sync_defects_for_task(proto)
+                if sync_res.get('status') != 'skipped':
+                    logger.info(f'[defect-sync] {sync_res.get("message", "")}')
+            except Exception as _se:
+                logger.warning(f'[defect-sync] 同步异常（已降级）: {_se}')
+            wf.run_design_phase1_for_selection()
+        finally:
+            _release_runs(lock_keys)
 
     threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
     return Response({'detail': '测试点合并已启动（模块拆分→测试点→风险→PCI→三路合并）'})
+
+
+@api_view(['POST'])
+def modao_sync_defects(request, pk):
+    """手动触发禅道缺陷增量同步（供前端「同步缺陷库」按钮与召回排查使用）。
+
+    body 可选: {"force_full": true} 强制全量重拉（如 embedding 模型换版后手动重建）。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    project = getattr(proto, 'project', None)
+    if not project:
+        return Response({'detail': '原型未关联项目，无法确定禅道产品'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    from apps.zentao.defect_sync import (
+        domain_frequency, resolve_product_ids, sync_defects_for_project,
+    )
+    if not resolve_product_ids(project):
+        return Response({'detail': f'项目「{project.name}」未配置禅道产品映射，请先在后台补建'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    force = bool(request.data.get('force_full'))
+    try:
+        res = sync_defects_for_project(project, force_full=force)
+    except Exception as e:
+        logger.warning(f'[defect-sync] 手动同步失败 project={project.id}: {e}')
+        return Response({'detail': f'同步失败（流水线仍可使用上次库）: {e}',
+                         'status': 'failed'}, status=http_status.HTTP_502_BAD_GATEWAY)
+    res['domain_frequency'] = domain_frequency(project, top_n=8)
+    return Response(res)
 
 
 @api_view(['POST'])
@@ -1122,13 +1354,20 @@ def modao_generate_cases(request, pk):
     # 画布级独立运行（page_ids 给定）时，放宽任务级闸门：仅校验该画布分支自身是否已有
     # 测试点，不再要求全部画布都完成阶段2确认——实现「每个画布独立生成用例、互不干扰」。
     if page_ids:
+        # 同一画布不能同时跑两段（都会写该画布产物），因此锁与 design 共用同一 key。
+        lock_keys, err = _lock_run_or_409(request, proto, 'generate-cases', page_ids)
+        if err is not None:
+            return err
         a_id, w_id, e_id = (request.data.get('analyzer_config_id'),
                             request.data.get('writer_config_id'),
                             request.data.get('embedder_config_id'))
 
         def job():
-            wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
-            wf.run_design_phase2_for_selection()
+            try:
+                wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
+                wf.run_design_phase2_for_selection()
+            finally:
+                _release_runs(lock_keys)
 
         threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
         return Response({'detail': '测试用例生成已启动（指定画布：用例→冒烟→质量→Excel）'})
@@ -1209,6 +1448,62 @@ def modao_adoption_diff(request, pk):
         return Response({'detail': f'偏差对比失败：{e}'},
                         status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
     return Response(prev)
+
+
+@api_view(['GET'])
+def modao_defect_report(request, pk):
+    """缺陷命中率报表（阶段3度量，只读）：本次生成的测试点对历史缺陷的覆盖情况。
+
+    每个已有最终测试点的画布独立出报表：
+    - domain_hit_rate：测试点落在历史缺陷业务域的比例
+    - bug_coverage：召回缺陷样本中被测试点覆盖的比例
+    - uncovered_bugs：疑似遗漏的历史缺陷场景（补偿「遗漏不可见」盲区）
+
+    GET 可选 ?page_ids=1072,1073 只看指定画布。
+    """
+    import json as _json
+    from apps.zentao.defect_sync import defect_hit_report
+
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    project = getattr(proto, 'project', None)
+    if not project:
+        return Response({'detail': '原型未关联项目，无法计算缺陷命中率'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    raw_ids = request.query_params.get('page_ids') or ''
+    page_ids = {int(x) for x in raw_ids.split(',') if x.strip().isdigit()} if raw_ids else None
+    pages = proto.pages.exclude(page_testpoints_json='').exclude(page_testpoints_json__isnull=True)
+    if page_ids:
+        pages = pages.filter(id__in=page_ids)
+    report, skipped = {}, 0
+    for pg in pages:
+        try:
+            tps = _json.loads(pg.page_testpoints_json)
+        except Exception:
+            continue
+        if not isinstance(tps, list) or not tps:
+            continue
+        r = defect_hit_report(project, tps, query_text=pg.page_name)
+        if r.get('skipped'):
+            skipped += 1
+            if not report and r.get('reason'):
+                report['_skipped_reason'] = r['reason']
+            continue
+        report[str(pg.id)] = {
+            'page_name': pg.page_name,
+            'tp_total': r['tp_total'],
+            'domain_hit_rate': r['domain_hit_rate'],
+            'bug_universe': r['bug_universe'],
+            'bug_covered': r['bug_covered'],
+            'bug_borderline': r['bug_borderline'],
+            'bug_coverage': r['bug_coverage'],
+            'bug_details': r['bug_details'],
+            'uncovered_bugs': r['uncovered_bugs'],
+        }
+    if not report:
+        return Response({'detail': '无可计算的画布（无最终测试点或未开启缺陷召回）',
+                         'skipped_reason': report.get('_skipped_reason', '')},
+                        status=http_status.HTTP_404_NOT_FOUND)
+    return Response({'pages': report, 'skipped_pages': skipped})
 
 
 @api_view(['POST'])
@@ -1592,6 +1887,11 @@ def modao_page_reset(request, pk):
         return Response({'detail': '画布不存在'}, status=http_status.HTTP_404_NOT_FOUND)
     if proto.status in ('extracting', 'structuring', 'clarifying', 'designing'):
         return Response({'detail': '任务正在运行，请等待结束后再回退'}, status=http_status.HTTP_409_CONFLICT)
+    # 画布级运行刚启动、status 还没切到 designing 的窗口期内也要拦住：
+    # 回退会清空该画布产物，与正在跑的生成线程争抢同一行
+    if _running_page_runs(proto.pk) or _running_proto_run(proto.pk):
+        return Response({'detail': '该任务仍有画布在生成中，请等待结束后再回退（回退会清空产物）'},
+                        status=http_status.HTTP_409_CONFLICT)
 
     # 1) 画布级进度回退
     page.current_stage = stage - 1
@@ -1661,7 +1961,7 @@ def modao_ask(request, pk):
 @api_view(['GET', 'DELETE'])
 def modao_detail(request, pk):
     proto = get_object_or_404(ModaoPrototype, pk=pk)
-    # 自动回收：designing 状态超时无更新 → 线程已死，标记 failed 避免永久卡住
+    # 自动回收僵尸运行态（无锁 + 心跳停）：打开页面即解除前端按钮禁用，用户可直接重跑
     _recover_stale_designing(proto)
     if request.method == 'DELETE':
         if not _user_can_access_proto(request.user, proto):
@@ -1675,13 +1975,21 @@ def modao_detail(request, pk):
     # 只在「进入当前阶段」抽屉和「用例集合」tab 用到，首屏画布卡片完全不需要。
     # 轻量模式约 112KB（-95%），前端切 tab / 开抽屉时再拉一次全量。
     is_light = str(request.query_params.get('light') or '').lower() in ('1', 'true', 'yes')
+    # 正在运行的画布（进程内锁快照）：前端据此把对应画布标成「生成中 已 X 分」并禁用按钮，
+    # 避免用户看不到进度反复点击（proto 100 的重复提交就是这么来的）。
+    running_pages = _running_page_runs(proto.pk)
+    proto_running = _running_proto_run(proto.pk)   # 任务级（全量/选中联合）是否在跑
     if is_light:
         data = ModaoPrototypeLightSerializer(proto).data
         # 注意：轻量模式不返回用例产物，adopted_keys 依赖 testcases/smoke 解析，
         # 首屏画布卡片也不需要它；仅全量模式提供。
+        data['running_pages'] = running_pages
+        data['proto_running'] = proto_running
         return Response(data)
 
     data = ModaoPrototypeSerializer(proto).data
+    data['running_pages'] = running_pages
+    data['proto_running'] = proto_running
     # 前端「用例合并采纳」隐藏已采纳行用：已入库用例的 key 集合（普通=pageId#index，冒烟=smoke#pageId#index）
     data['adopted_keys'] = sorted(_adopted_entry_keys(proto))
     return Response(data)

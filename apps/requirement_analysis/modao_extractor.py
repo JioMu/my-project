@@ -22,10 +22,21 @@ import hashlib
 import logging
 import asyncio
 import time
+from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 from urllib.parse import urljoin, quote
 
 logger = logging.getLogger(__name__)
+
+# 产物元数据版本：改动提示词/解析逻辑时同步更新，用于线上结果差异归因
+# （「模型换了」还是「代码改了」）。与 modao_workflow.MODAO_DESIGN_PROMPT_VERSION 配合使用。
+MODAO_EXTRACT_PROMPT_VERSION = '2026-11-16'
+
+# 抽取类调用的统一温度：必须为 0。
+# ⚠️ 2026-11-16 实测：融合调用此前未传 temperature，回退到配置里的 0.7，
+# 同一份 PRD 读两次分别产出 59 / 29 条需求，下游测试点 18 / 9 条——
+# 抽取任务需要的是「同输入同输出」，多样性应由显式多采样实现，不能靠高温随机。
+EXTRACT_TEMPERATURE = 0
 
 # 并发视觉 OCR 的最大并行路数（受信号量限制）。
 OCR_CONCURRENCY = 8
@@ -156,6 +167,25 @@ _PRD_DOC_PAGE_RE = re.compile(
     r'data-doc-page="[^"]+"[^>]{0,200}>'
     r'|<[a-zA-Z][^>]{0,300}?data-doc-page="[^"]+"[^>]{0,300}?'
     r'class="[^"]*\bdoc-page\b[^"]*"[^>]{0,200}>'
+)
+# ---------- 第 7 种 PRD 版式（2026-11-16 实测「Lovin1.3.16-PRD.html」）----------
+# 上面三种判据（requirement-module / doc-page / const P=[）在该版式里**全部为 0**，
+# 导致三条识别路径失效、报「未能识别该地址的内容格式」。真实结构：
+#   <section class="version-sheet" data-page-content="version">          ← 文档头/版本概览
+#   <section class="requirement-page" data-page-content="task-center">   ← 一个页面的需求
+#     <div class="requirement-head"><h1>任务中心</h1>…
+#     <article class="page-card req-card mapped">…<div class="rule-section-title">…
+#   <section class="prototype-page">…                                    ← 内嵌截图（base64）
+# 同样要求 class 与 data-page-content 同标签出现，避免正文里引用类名被误判成切分点。
+_PRD_REQ_PAGE_RE = re.compile(
+    r'<section[^>]{0,400}?class="[^"]*\brequirement-page\b[^"]*"[^>]{0,400}?'
+    r'data-page-content="[^"]+"[^>]{0,200}>'
+    r'|<section[^>]{0,400}?data-page-content="[^"]+"[^>]{0,400}?'
+    r'class="[^"]*\brequirement-page\b[^"]*"[^>]{0,200}>'
+)
+_PRD_VERSION_SHEET_RE = re.compile(
+    r'<section[^>]{0,400}?class="[^"]*\bversion-sheet\b[^"]*"[^>]{0,400}?'
+    r'data-page-content="[^"]+"[^>]{0,200}>'
 )
 # 内联 base64 图片（data URI）：用于解析前剥离，避免超大字符串拖慢正则
 _DATA_URI_RE = re.compile(r'data:image/[^"\')]{200,}')
@@ -1440,6 +1470,10 @@ class ModaoExtractor:
         n_doc = len(_PRD_DOC_PAGE_RE.findall(html_text))
         if n_doc >= 2:
             return True
+        # ⚠️ 2026-11-16：第 7 种版式（Lovin 1.3.16）：`<section class="requirement-page"
+        # data-page-content="xxx">` 承载需求正文，截图在 `.prototype-page` 里。
+        if len(_PRD_REQ_PAGE_RE.findall(html_text)) >= 2:
+            return True
         n_card = html_text.count(_PRD_CARD_CLS)
         return n_card >= 2
 
@@ -1556,6 +1590,39 @@ class ModaoExtractor:
                         if t:
                             proto_titles2.append(re.sub(r'^[0-9０-９]+\s*', '', t))
                 return modules, proto_titles2
+
+        # ⚠️ 2026-11-16：第 7 种版式（Lovin1.3.16-PRD.html），切成「一个 requirement-page
+        # 一个模块」；其上方若有 version-sheet（版本概览）则单独成模块，保留版本范围/
+        # 本次新增/明确不做等上下文（这些是后续测试点的重要依据）。
+        req_starts = [m.start() for m in _PRD_REQ_PAGE_RE.finditer(html_text)]
+        if req_starts:
+            m_ver = _PRD_VERSION_SHEET_RE.search(html_text[:req_starts[0] + 1])
+            if m_ver:
+                ver_text = cls._html_to_text(html_text[m_ver.start():req_starts[0]])
+                if ver_text:
+                    modules.append({
+                        'id': 'version', 'name': '版本概览', 'owner': '',
+                        'summary': '', 'text': ver_text,
+                    })
+            bounds = req_starts + [len(html_text)]
+            for i in range(len(bounds) - 1):
+                seg = html_text[bounds[i]:bounds[i + 1]]
+                text = cls._html_to_text(seg)
+                if not text:
+                    continue
+                m_pc = re.search(r'data-page-content="([^"]+)"', seg[:400])
+                pid = m_pc.group(1) if m_pc else ''
+                name = ''
+                m_h = re.search(r'<h[12][^>]*>(.*?)</h[12]>', seg, re.S)
+                if m_h:
+                    name = cls._html_to_text(m_h.group(1))
+                if not name:
+                    name = pid or f'需求模块{i + 1}'
+                modules.append({
+                    'id': pid, 'name': name, 'owner': '', 'summary': '', 'text': text,
+                })
+            if modules:
+                return modules, []
 
         # 需求模块：按 class 位置切片（同构、不嵌套），避免逐字符括号配对。
         # 切片起点回退到所在标签的 '<'，否则首段会混入 `class="..." id="...">` 属性文本。
@@ -1723,6 +1790,97 @@ class ModaoExtractor:
             })
         return modules
 
+    # ---------- 通用文档兜底（未知 PRD 版式，第 N 种）----------
+    # 背景（2026-11-16）：自研 PRD 报告页**每个产品版本都会换一套类名**
+    # （requirement-module → doc-page → const P=[ → requirement-page），白名单式探测
+    # 每换一版就失效，报「未能识别该地址的内容格式」，11 天内改了 4 次。
+    # 真正稳定的特征是**形态**而不是类名：单文件大 HTML、无内联 pages 树、
+    # 剥离 base64 后仍有大量正文、每个页面对应一个 h1/h2。
+    # 因此这里提供与类名无关的兜底：宁可切得粗，也绝不返回 0 页。
+    _GENERIC_HEADING_RE = re.compile(r'<h([12])\b[^>]*>(.*?)</h\1>', re.S | re.I)
+    _GENERIC_BLOCK_RE = re.compile(r'<(section|article)\b[^>]*>', re.I)
+    _GENERIC_MIN_TEXT = 1200      # 可见正文低于该值视为非文档（避免把空壳页当需求）
+    _GENERIC_MIN_SEG = 40         # 单段正文低于该值视为目录项/装饰标题，跳过
+
+    @classmethod
+    def _parse_generic_document(cls, html_text: str):
+        """按文档形态切页，返回 ([{'id','name','owner','summary','text'}], [])。
+
+        切分优先级：
+          1. ≥2 个 h1/h2 → 每个标题到下一个标题之间为一页，标题即页名；
+          2. 否则 ≥2 个 section/article 且正文足够 → 按容器切，页名取块内首个标题；
+          3. 否则整篇作为 1 页「全文」。
+        内联 pages 页面树的单文件 H5 原型**不接管**（会返回空，让原 H5 路径继续）。
+        """
+        if not html_text:
+            return [], []
+        if _SINGLEFILE_H5_PAGES_RE.search(html_text):
+            return [], []
+        body = re.sub(r'<(script|style|template)\b[^>]*>.*?</\1>', ' ',
+                      html_text, flags=re.S | re.I)
+        body = re.sub(r'<!--.*?-->', ' ', body, flags=re.S)
+        full_text = cls._html_to_text(body)
+        if len(full_text) < cls._GENERIC_MIN_TEXT:
+            return [], []
+
+        modules: List[Dict[str, str]] = []
+
+        def _headings(level):
+            pat = re.compile(r'<h%d\b[^>]*>(.*?)</h%d>' % (level, level), re.S | re.I)
+            out = []
+            for m in pat.finditer(body):
+                name = cls._html_to_text(m.group(1)).strip()
+                if name:
+                    out.append((m.start(), name))
+            return out
+
+        # 优先按 h1 切（一页一块），h1 不足时才退到 h2：让 h2 留在页面正文内部，
+        # 避免把「版本范围/明确不做」这类小节切成独立画布（实测会 15 页拆成 27 页）。
+        h1s, h2s = _headings(1), _headings(2)
+        heads = h1s if len(h1s) >= 2 else (h2s if len(h2s) >= 2 else [])
+        if heads:
+            bounds = [pos for pos, _ in heads] + [len(body)]
+            for i, (pos, name) in enumerate(heads):
+                seg_text = cls._html_to_text(body[pos:bounds[i + 1]])
+                if len(seg_text) < cls._GENERIC_MIN_SEG:
+                    continue
+                modules.append({
+                    'id': '', 'name': name[:80], 'owner': '', 'summary': '',
+                    'text': seg_text,
+                })
+
+        if not modules:
+            blocks = [m.start() for m in cls._GENERIC_BLOCK_RE.finditer(body)]
+            if len(blocks) >= 2:
+                bounds = blocks + [len(body)]
+                for i in range(len(blocks)):
+                    seg = body[bounds[i]:bounds[i + 1]]
+                    seg_text = cls._html_to_text(seg)
+                    if len(seg_text) < cls._GENERIC_MIN_SEG:
+                        continue
+                    m_h = cls._GENERIC_HEADING_RE.search(seg)
+                    name = cls._html_to_text(m_h.group(2)).strip() if m_h else ''
+                    modules.append({
+                        'id': '', 'name': (name or f'区块{i + 1}')[:80], 'owner': '',
+                        'summary': '', 'text': seg_text,
+                    })
+
+        if modules:
+            # 同名段去重：同一页面常在「需求正文区」和「截图预览区」各渲染一次，
+            # 保留正文更长的那个（截图区通常只剩标题+导航文字）。
+            merged: Dict[str, Dict[str, str]] = {}
+            order: List[str] = []
+            for mod in modules:
+                key = re.sub(r'\s+', '', mod['name'])
+                if key not in merged:
+                    merged[key] = mod
+                    order.append(key)
+                elif len(mod['text']) > len(merged[key]['text']):
+                    merged[key] = mod
+            return [merged[k] for k in order], []
+
+        return [{'id': '', 'name': '全文', 'owner': '', 'summary': '', 'text': full_text}], []
+
     @classmethod
     def _prd_page_specs(cls, modules, proto_titles):
         """把 (需求模块, 页面标题) 组装成落库页规格。
@@ -1772,7 +1930,10 @@ class ModaoExtractor:
             # 命中 PRD 特征即可返回，避免无谓读完 100MB。
             buf = []
             size = 0
-            limit = 8 * 1024 * 1024  # 最多扫 8MB 就够命中特征（模块/卡片通常在文档中前部）
+            # ⚠️ 2026-11-16：原实现「读满 8MB 没命中就 return False」，但新版 PRD
+            # （Lovin 1.3.16）的正文在 10MB 之后——前面 11MB 全是内联 base64 截图，
+            # 于是必然漏判。改为扫到命中或读满 64MB 上限为止，命中即提前返回。
+            limit = 64 * 1024 * 1024
             for chunk in resp.iter_content(chunk_size=65536):
                 if not chunk:
                     break
@@ -1780,18 +1941,20 @@ class ModaoExtractor:
                 size += len(chunk)
                 joined = b''.join(buf).decode('utf-8', 'ignore')
                 # 编辑器版额外用「页面菜单」提前认定：其 `const P=[...]` 常在几十 MB
-                # 内联截图之后，8MB 窗口读不到，只靠 _is_prd_report_html 会漏判。
+                # 内联截图之后，只靠 _is_prd_report_html 会漏判。
                 if (ModaoExtractor._is_prd_report_html(joined)
                         or ModaoExtractor._is_prd_parray_menu(joined)):
                     return True
                 if size >= limit:
-                    return False
-                continue
+                    break
             joined = b''.join(buf).decode('utf-8', 'ignore')
-            if length and size < length:
-                # 未读完且特征未命中：降级为一次全文判断（少数模块在文档尾部的情况）
-                return False
-            return ModaoExtractor._is_prd_report_html(joined)
+            stripped = _DATA_URI_RE.sub(' [IMG] ', joined)
+            if ModaoExtractor._is_prd_report_html(stripped):
+                return True
+            # 未知版式：只要有足够正文、且不是内联 pages 的 H5 原型，也按文档型处理
+            # （由 extract_prd_report_sync 走通用兜底解析），避免又落回「未识别格式」。
+            modules, _titles = ModaoExtractor._parse_generic_document(stripped)
+            return bool(modules)
         except Exception:
             return False
 
@@ -1844,14 +2007,31 @@ class ModaoExtractor:
                 f'文档较大（{raw_len // 1024 // 1024}MB，其中绝大部分为内嵌截图），'
                 f'已跳过截图仅提取需求正文')
 
+        # ⚠️ 2026-11-16：未知版式走通用文档兜底，不再直接判失败。
+        # 历史上每个新 PRD 模板（1.2.20 / 1.3.0 / 1.3.10 / 1.3.14 / 1.3.16）都要改一次代码，
+        # 白名单式探测注定跟不上模板改版；这里改为「先认已知版式，认不出就按形态切页」。
+        _generic_mode = False
+        _parray = False
         if not self._is_prd_report_html(html_text):
-            return {'run_id': self.run_id, 'url': url, 'pages': pages,
-                    'warnings': warnings + ['未识别为 PRD 报告页格式']}
+            modules, proto_titles = self._parse_generic_document(html_text)
+            if not modules:
+                return {'run_id': self.run_id, 'url': url, 'pages': pages,
+                        'warnings': warnings + [
+                            '未识别为 PRD 报告页格式，且正文内容过少'
+                            f'（可见文本不足 {self._GENERIC_MIN_TEXT} 字）']}
+            _generic_mode = True
+            warnings.append(
+                '未识别到具体 PRD 版式，已按「通用文档结构」解析（按页面标题切分）。'
+                '页名与归属建议在「校验画布模块」中确认；'
+                '若切分不理想，请把该文档地址反馈给研发以新增版式支持')
+            logger.warning(f'[PRD报告页] 未知版式 → 通用文档兜底，解析出 {len(modules)} 页')
 
         # 两种承载方式分支：编辑器版正文在内联 `const P=[...]`，doc-page 版正文在 HTML 结构里。
         # 静态 HTML 的 `#doc` 只有当前激活页，编辑器版必须走 P 数组，否则只能拿到 1 页。
-        _parray = self._is_prd_parray_html(html_text)
-        if _parray:
+        _parray = (not _generic_mode) and self._is_prd_parray_html(html_text)
+        if _generic_mode:
+            pass
+        elif _parray:
             modules = self._parse_prd_parray(html_text)
             proto_titles = []
             if not modules:
@@ -1887,7 +2067,9 @@ class ModaoExtractor:
                 # 这些条目是需求模块（名字可能含「引导/登录」等模板关键词，
                 # 但内容是真实需求），不要按原型模板页的启发式丢弃。
                 # 原型画布（墨刀/webshare/Axure）不带此标记，行为完全不变。
-                'prd_module': True,
+                # 通用兜底模式下版式未知，不享受该豁免（避免把无关页面当需求保留）。
+                'prd_module': not _generic_mode,
+                'generic_document': _generic_mode,
                 'annotations': [],
                 'screenshot': '',
                 'screenshot_segments': [],
@@ -1902,7 +2084,18 @@ class ModaoExtractor:
             + '（内嵌截图未做识别，如需图片内容请另行提供）')
 
         result: Dict[str, Any] = {
-            'run_id': self.run_id, 'url': url, 'pages': pages, 'warnings': warnings}
+            'run_id': self.run_id, 'url': url, 'pages': pages, 'warnings': warnings,
+            # 归因元数据：同一份原型两次读取结果不同时，先看这里区分
+            # 「模型/温度变了」还是「解析代码变了」，不必再靠猜。
+            'generation_meta': {
+                'prompt_version': MODAO_EXTRACT_PROMPT_VERSION,
+                'parser': 'generic_document' if _generic_mode else ('p_array' if _parray else 'prd_report'),
+                'fusion_model': getattr(fusion_config, 'model_name', '') if fusion_config else '',
+                'fusion_temperature': EXTRACT_TEMPERATURE,
+                'dual_fusion': bool(dual_fusion),
+                'extracted_at': datetime.now().isoformat(timespec='seconds'),
+            },
+        }
 
         # 纯 DOM 融合：本格式没有截图，融合实际只跑 DOM 一路。
         # 必须产出 fused_requirements，否则阶段0「融合需求为空」门禁会阻断该格式。
@@ -4717,7 +4910,8 @@ class ModaoExtractor:
                 {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
             ]}]
             result = await AIModelService.call_openai_compatible_api(
-                vision_config, messages, max_tokens=4000
+                vision_config, messages, max_tokens=4000,
+                temperature=EXTRACT_TEMPERATURE
             )
             raw = result['choices'][0]['message']['content'].strip()
             _ocr_elapsed = _t.time() - _ocr_t0
@@ -4754,7 +4948,8 @@ class ModaoExtractor:
                     {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
                 ]}]
                 retry_result = await AIModelService.call_openai_compatible_api(
-                    vision_config, retry_messages, max_tokens=4000
+                    vision_config, retry_messages, max_tokens=4000,
+                    temperature=EXTRACT_TEMPERATURE
                 )
                 retry_raw = retry_result['choices'][0]['message']['content'].strip()
                 retry_payload = self._parse_visual_payload(retry_raw)
@@ -4789,7 +4984,8 @@ class ModaoExtractor:
                     {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{b64}'}},
                 ]}]
                 state_result = await AIModelService.call_openai_compatible_api(
-                    vision_config, state_messages, max_tokens=4000
+                    vision_config, state_messages, max_tokens=4000,
+                    temperature=EXTRACT_TEMPERATURE
                 )
                 state_raw = state_result['choices'][0]['message']['content'].strip()
                 state_payload = self._parse_visual_payload(state_raw)
@@ -5047,7 +5243,8 @@ class ModaoExtractor:
                     try:
                         t_b0 = time.time()
                         result = await aim_service.call_openai_compatible_api(
-                            fusion_config, messages, max_tokens=16000)
+                            fusion_config, messages, max_tokens=16000,
+                            temperature=EXTRACT_TEMPERATURE)
                         content = (result['choices'][0]['message']['content'] or '') if result else ''
                         parsed = _parse_llm_json_array(content)
                         elapsed = time.time() - t_b0
@@ -5097,7 +5294,8 @@ class ModaoExtractor:
         ]
         try:
             result = await aim_service.call_openai_compatible_api(
-                fusion_config, messages, max_tokens=16000)
+                fusion_config, messages, max_tokens=16000,
+                temperature=EXTRACT_TEMPERATURE)
             content = (result['choices'][0]['message']['content'] or '') if result else ''
             parsed = _parse_llm_json_array(content)
             _dbg = (f'[FUSION] fuse_reqs ({batch_label}) dom={len(dom_reqs)} vis={len(vis_reqs)} '

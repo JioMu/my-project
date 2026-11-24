@@ -20,6 +20,26 @@ services:
       timeout: 10s
       retries: 15
 
+  # Redis：墨刀任务锁（画布级/任务级运行锁、任务级写锁）与僵尸判定依赖它跨进程共享。
+  # 之前编排里没有这个服务，.env 的 REDIS_URL=redis://redis:6379/0 解析失败 →
+  # modao_runlock 一直在进程内降级（单进程 runserver 下无感，多 worker/多副本下会失去互斥）。
+  # 注意：backend **不** depends_on 它 —— Redis 起不来时后端仍应能启动，
+  # 锁会自动回落进程内实现（见 apps/requirement_analysis/modao_runlock.py）。
+  redis:
+    image: redis:7-alpine
+    container_name: testhub-redis
+    restart: always
+    command: redis-server --appendonly yes
+    volumes:
+      - testhub-redis-data:/data
+    networks:
+      - testhub-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   backend:
     build:
       context: .
@@ -83,3 +103,4 @@ volumes:
   testhub-logs:
   testhub-chroma-data:
   testhub-midscene:
+  testhub-redis-data:

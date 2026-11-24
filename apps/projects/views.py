@@ -472,6 +472,98 @@ def knowledge_fs_tree(request, project_id):
     })
 
 
+def _kb_index_payload(kb_path, index=None):
+    """模块索引的统一返回结构（页面直接渲染，不用再拼字段）。"""
+    from apps.projects import kb_index
+    data = index if index is not None else (kb_index.load_index(kb_path) or {})
+    path = kb_index.path_of(kb_path)
+    return {
+        'enabled': True,
+        'kb_path': kb_path,
+        'index_path': path,
+        'exists': os.path.isfile(path),
+        'modules': len(data.get('modules') or {}),
+        'shared_files': len(data.get('shared_files') or []),
+        'generated_at': data.get('generated_at') or '',
+        'index': data,
+    }
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([permissions.IsAuthenticated])
+def knowledge_fs_module_index(request, project_id):
+    """读取 / 生成 / 保存「文件知识库 → 模块索引」。
+
+    GET  → 当前状态 + 完整索引内容（页面展示与编辑用）
+    POST → {"action": "build", "modules": "邀请互动,状态记录", "merge": true, "dry_run": false}
+           扫描目录重新生成（默认保留手工维护的 keywords / files）
+         → {"action": "save", "index": {...}}   保存页面编辑后的索引
+
+    为什么需要它：墨刀需求分析注入知识库时按「功能模块 → 文档」取内容，
+    原实现只能靠目录名猜（目录 07_邀请 vs 模块「邀请互动」就猜不中，退化成按相关性取 5 个文件）。
+    索引让录入侧显式声明归属；**不写索引时行为完全不变**（回退目录名匹配）。
+    """
+    from apps.projects import kb_index
+    from apps.requirement_analysis.models import AIModelService
+
+    try:
+        project = Project.objects.get(id=project_id)
+    except Project.DoesNotExist:
+        return Response({'error': '项目不存在'}, status=404)
+
+    kb_path = AIModelService._resolve_knowledge_path(project)
+    if not kb_path:
+        return Response({'error': '项目未配置文件知识库目录，或目录不存在'}, status=400)
+
+    if request.method == 'GET':
+        return Response(_kb_index_payload(kb_path))
+
+    action = str(request.data.get('action') or 'build').strip().lower()
+
+    if action == 'save':
+        data = request.data.get('index')
+        err = kb_index.validate_index(data)
+        if err:
+            return Response({'error': err}, status=400)
+        try:
+            kb_index.save_index(kb_path, data)
+        except Exception as e:                # noqa: BLE001
+            logger.exception('[KB索引] 保存失败')
+            return Response({'error': f'写入索引失败：{e}'}, status=500)
+        payload = _kb_index_payload(kb_path)
+        payload['message'] = '索引已保存'
+        return Response(payload)
+
+    if action != 'build':
+        return Response({'error': f'未知操作：{action}'}, status=400)
+
+    raw_modules = request.data.get('modules') or ''
+    names = [x.strip() for x in re.split(r'[,，;；\s]+', str(raw_modules)) if x.strip()]
+    try:
+        index, warnings = kb_index.build_index(kb_path, merge=bool(request.data.get('merge', True)))
+    except Exception as e:                    # noqa: BLE001
+        logger.exception('[KB索引] 扫描失败')
+        return Response({'error': f'扫描知识库目录失败：{e}'}, status=500)
+    if names:
+        index = kb_index.align_modules(index, names)
+
+    dry_run = bool(request.data.get('dry_run'))
+    if not dry_run:
+        try:
+            kb_index.save_index(kb_path, index)
+        except Exception as e:                # noqa: BLE001
+            logger.exception('[KB索引] 写入失败')
+            return Response({'error': f'写入索引失败：{e}'}, status=500)
+
+    payload = _kb_index_payload(kb_path, index=index)
+    payload.update({
+        'dry_run': dry_run,
+        'warnings': warnings,
+        'message': '预览已生成（未写入）' if dry_run else '索引已更新',
+    })
+    return Response(payload)
+
+
 @api_view(['GET', 'PUT', 'PATCH', 'DELETE'])
 @permission_classes([permissions.IsAuthenticated])
 def knowledge_fs_file(request, project_id, file_path):

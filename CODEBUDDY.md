@@ -127,9 +127,16 @@ docker ps --format "{{.Names}} | {{.Status}}" | Select-String testhub-backend
 .\scripts\deploy_prod.ps1 -BackendOnly            # 默认：重建镜像 + compose 替换 + 健康检查
 .\scripts\deploy_prod.ps1 -BackendOnly -HotPatch  # 应急：tar + docker cp + restart（约 15 秒）
 .\scripts\deploy_prod.ps1 -ChangedFilesFile changed.txt   # CI 按改动文件自动判定范围
+.\scripts\deploy_prod.ps1 -BackendOnly -Force      # 明知有任务在跑也要发布（跳过确认）
+.\scripts\deploy_prod.ps1 -BackendOnly -SkipRunningCheck   # 后端没起来时跳过运行中任务检查
 ```
 
 - 后端默认走**镜像重建**（秒级且持久）。`-HotPatch` 的改动在容器下次被重建时**会全部丢失**，因为 `/app` 不是 bind mount。
+- **部署会打断运行中的分析任务（2026-11-16 事故）**：需求分析/测试点/用例生成跑在后端容器的 Python 线程里（没有 Celery worker），
+  而 `compose up -d` 是 `Recreate`：容器一换，这些线程立即消失，任务永久卡在 `extracting/structuring/designing`。
+  脚本已内置前置检查 `Get-InFlightTasks`：命中则交互模式要求输入 `YES`；CI 与 `-Force` 只警告；`-SkipRunningCheck` 完全跳过。
+  修该检查时注意脚本顶部是 `$ErrorActionPreference='Stop'`，`docker exec` 的 stderr（python 的 RequestsDependencyWarning）
+  会被当成终止错误 → `catch` 吞掉 → 守卫静默失效；函数内部已临时降 EAP 并加 `-e PYTHONWARNINGS=ignore`。
 - Windows 下 `docker cp` 拷目录会随机漏文件：热更新必须先 `tar -cf` 再 `docker cp` 单文件，容器内 `tar -xf -C /app` 解包并清 `__pycache__`（脚本已内置，且 `--exclude __pycache__`）。
 - 健康检查判据：`/api/` 返回 404 = Django 已起来；`/api/schema/` 必须 200（某个 ViewSet 的 `filterset_fields` 写错会让它 500）。
 - 后端容器是被 **`Recreate`** 而非 `restart`：这正是 `-HotPatch` 的代码会在下次发布时丢失的原因。
