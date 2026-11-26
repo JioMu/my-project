@@ -1943,13 +1943,16 @@ class ModaoExtractor:
                 # 编辑器版额外用「页面菜单」提前认定：其 `const P=[...]` 常在几十 MB
                 # 内联截图之后，只靠 _is_prd_report_html 会漏判。
                 if (ModaoExtractor._is_prd_report_html(joined)
-                        or ModaoExtractor._is_prd_parray_menu(joined)):
+                        or ModaoExtractor._is_prd_parray_menu(joined)
+                        # 新格式标记在 <html> 上，第一块就能命中，不必读完整个大文件
+                        or ModaoExtractor._is_prd_schema_html(joined)):
                     return True
                 if size >= limit:
                     break
             joined = b''.join(buf).decode('utf-8', 'ignore')
             stripped = _DATA_URI_RE.sub(' [IMG] ', joined)
-            if ModaoExtractor._is_prd_report_html(stripped):
+            if (ModaoExtractor._is_prd_report_html(stripped)
+                    or ModaoExtractor._is_prd_schema_html(stripped)):
                 return True
             # 未知版式：只要有足够正文、且不是内联 pages 的 H5 原型，也按文档型处理
             # （由 extract_prd_report_sync 走通用兜底解析），避免又落回「未识别格式」。
@@ -1957,6 +1960,184 @@ class ModaoExtractor:
             return bool(modules)
         except Exception:
             return False
+
+    # ---------- 新格式：产品方《PRD 结构标记约定 1.0》（2026-11-26） ----------
+    # 与旧版式的本质区别：旧版靠 class 名/DOM 形状猜结构（每个版本换套类名就要改代码），
+    # 本格式由产品方显式给出 模块 → 页面/状态 → 需求条目 三层标记，且承诺跨版本稳定。
+    # 因此这条路径：① 不切字符串 ② 不用视觉模型 ③ 不用 LLM 融合（条目本身就是原文精确需求）。
+    _PRD_KIND_CN = {'explain': '说明', 'operate': '操作', 'records': '明细记录', 'copy': '展示文案'}
+
+    @classmethod
+    def _is_prd_schema_html(cls, html_text: str) -> bool:
+        """data-prd-schema 标在 <html> 上，必在文档最前部；只扫前 20KB，不全文扫描。"""
+        return bool(html_text) and 'data-prd-schema' in html_text[:20000]
+
+    @classmethod
+    def _prd_text_of(cls, el, xpath: str = './/*[@data-prd-text]') -> str:
+        nodes = el.xpath(xpath)
+        if not nodes:
+            return ''
+        return ' '.join(' '.join(''.join(n.itertext()).split()) for n in nodes).strip()
+
+    @classmethod
+    def _prd_schema_block_item(cls, blk) -> Optional[Dict[str, Any]]:
+        """取一条 data-prd-block；空编辑占位/空正文返回 None（约定要求忽略）。"""
+        if (blk.get('data-prd-empty') or '').strip().lower() == 'true':
+            return None
+        kind = (blk.get('data-prd-kind') or '').strip()
+        # 正文优先取 [data-prd-text]（约定：不含列表箭头）；缺失时退回条目自身文本并剥箭头
+        text = cls._prd_text_of(blk)
+        if not text:
+            text = ' '.join(''.join(blk.itertext()).split()).strip(' ➢●•·-—')
+        if not text:
+            return None
+        title = ''
+        if kind == 'copy':
+            # 展示文案标题：[data-prd-copy] 容器内的 [data-prd-title="block"]。
+            # 容器可能在条目内部（更常见），也可能包住条目，两个方向都要找。
+            title = cls._prd_text_of(blk, './/*[@data-prd-title="block"]')
+            if not title:
+                holder = blk if blk.get('data-prd-copy') is not None else next(
+                    (a for a in blk.iterancestors() if a.get('data-prd-copy') is not None), None)
+                if holder is not None:
+                    title = cls._prd_text_of(holder, './/*[@data-prd-title="block"]')
+        return {'id': (blk.get('data-prd-block') or '').strip(), 'kind': kind,
+                'text': text, 'title': title}
+
+    @classmethod
+    def _parse_prd_schema_document(cls, html_text: str):
+        """按《PRD 结构标记约定 1.0》解析，返回 ``(pages, fused, meta)``。
+
+        归属一律取**最近的模块/页面祖先**（约定要求"通过最近的模块及页面祖先确定归属"），
+        所以不切字符串、天然不受嵌套影响；隐藏模块也照常提取（不按可见性筛选）。
+        结构认不出来时返回 (None, None, None)，让调用方回退旧链路。
+        """
+        try:
+            from lxml import html as _lxml_html
+            doc = _lxml_html.fromstring(html_text)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f'[PRD schema] lxml 解析失败，回退旧链路: {e}')
+            return None, None, None
+
+        root = doc if doc.get('data-prd-schema') is not None else next(
+            iter(doc.xpath('//*[@data-prd-schema]')), None)
+        schema_ver = (root.get('data-prd-schema') or '') if root is not None else ''
+        doc_id = (root.get('data-prd-document') or '') if root is not None else ''
+
+        def _nearest(el, attr):
+            return next((a for a in el.iterancestors() if a.get(attr) is not None), None)
+
+        # 模块元信息（标题/简介）
+        modules: Dict[str, Dict[str, str]] = {}
+        for m in doc.xpath('//*[@data-prd-module]'):
+            mid = (m.get('data-prd-module') or '').strip()
+            if not mid:
+                continue
+            modules[mid] = {
+                'title': cls._prd_text_of(m, './/*[@data-prd-title="module"]') or mid,
+                'summary': cls._prd_text_of(m, './/*[@data-prd-summary]'),
+            }
+
+        # 页面/状态（按文档顺序）
+        page_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for p_el in doc.xpath('//*[@data-prd-page]'):
+            pid = (p_el.get('data-prd-page') or '').strip()
+            m_el = _nearest(p_el, 'data-prd-module')
+            mid = (m_el.get('data-prd-module') or '').strip() if m_el is not None else ''
+            title = cls._prd_text_of(p_el, './/*[@data-prd-title="page"]') or pid
+            items = []
+            for blk in p_el.xpath('.//*[@data-prd-block]'):
+                # 只认最近页面祖先 = 当前页（避免嵌套页把别人的条目串进来）
+                if _nearest(blk, 'data-prd-page') is not p_el:
+                    continue
+                item = cls._prd_schema_block_item(blk)
+                if item:
+                    items.append(item)
+            if not items:
+                continue
+            page_groups.setdefault(mid, []).append({'id': pid, 'title': title, 'blocks': items})
+
+        # 公共规则：模块内"没有页面祖先"的条目（约定：不复制进每个页面）
+        common_blocks: Dict[str, List[Dict[str, Any]]] = {}
+        for blk in doc.xpath('//*[@data-prd-block]'):
+            if _nearest(blk, 'data-prd-page') is not None:
+                continue
+            m_el = _nearest(blk, 'data-prd-module')
+            if m_el is None:
+                continue
+            mid = (m_el.get('data-prd-module') or '').strip()
+            item = cls._prd_schema_block_item(blk)
+            if item:
+                common_blocks.setdefault(mid, []).append(item)
+
+        pages: List[Dict[str, Any]] = []
+        fused: List[Dict[str, Any]] = []
+
+        def _render(items) -> str:
+            lines = []
+            for it in items:
+                cn = cls._PRD_KIND_CN.get(it['kind'], it['kind'] or '需求')
+                head = f'【{cn}·{it["title"]}】' if it.get('title') else f'【{cn}】'
+                lines.append(head + it['text'])
+            return '\n'.join(lines)
+
+        def _emit(page_name: str, mid: str, items) -> None:
+            text = _render(items)
+            if not text:
+                return
+            meta = modules.get(mid) or {}
+            pages.append({
+                'page_no': len(pages) + 1,
+                'page_name': page_name,
+                'parent_name': meta.get('title', ''),
+                'folder': mid,
+                'text': text,
+                'dom_text': text,
+                'layer_text': '',
+                'vision_text': '',
+                'dom_text_len': len(text),
+                'vision_attempted': False,
+                'vision_success': False,
+                # 文档型来源：阶段0 视觉校验据此豁免（这类文档本来就没有截图）
+                'prd_module': True,
+                'generic_document': False,
+                'annotations': [],
+                'screenshot': '',
+                'screenshot_segments': [],
+                'visual_summary': '',
+                'visual_artifacts': [],
+                'extraction_warnings': [],
+            })
+            for it in items:
+                cn = cls._PRD_KIND_CN.get(it['kind'], it['kind'] or '需求')
+                fused.append({
+                    'source_pages': [page_name],
+                    'module': meta.get('title') or mid or page_name,
+                    'feature': it.get('title') or f'{cn}：{it["text"][:24]}',
+                    'interaction': it['text'],
+                    'evidence': 'A',
+                    'source_block': it.get('id', ''),
+                    'kind': it.get('kind', ''),
+                })
+
+        # 输出顺序：模块内先公共规则、再各页面/状态（符合文档阅读顺序）
+        seen = set()
+        order = list(modules) + [mid for mid in page_groups if mid not in modules]
+        for mid in order:
+            if mid in seen:
+                continue
+            seen.add(mid)
+            comm = common_blocks.get(mid) or []
+            if comm:
+                _emit(f'{(modules.get(mid) or {}).get("title") or mid}·公共规则', mid, comm)
+            for pg in page_groups.get(mid, []):
+                _emit(pg['title'], mid, pg['blocks'])
+
+        if not pages:
+            return None, None, None
+        return pages, fused, {'schema': schema_ver, 'document': doc_id,
+                             'modules': len(modules), 'pages': len(pages),
+                             'blocks': len(fused)}
 
     def extract_prd_report_sync(self, url: str, cookies: Optional[str] = None,
                                 timeout: int = 120, dual_fusion: bool = False,
@@ -2006,6 +2187,39 @@ class ModaoExtractor:
             warnings.append(
                 f'文档较大（{raw_len // 1024 // 1024}MB，其中绝大部分为内嵌截图），'
                 f'已跳过截图仅提取需求正文')
+
+        # ── 新格式优先：产品方《PRD 结构标记约定 1.0》（2026-11-26）──
+        # 带 data-prd-schema 就确定性解析：不猜类名、不调模型，跨版本稳定。
+        # 这是唯一一条"产品侧承诺不随发版变化"的路径，因此放在所有旧版式判断之前。
+        if self._is_prd_schema_html(html_text):
+            s_pages, s_fused, s_meta = self._parse_prd_schema_document(html_text)
+            if s_pages:
+                _ver = s_meta.get('schema') or '?'
+                warnings.append(
+                    f'按《PRD 结构标记约定》{_ver} 解析：{s_meta["modules"]} 个模块 / '
+                    f'{s_meta["pages"]} 个页面·状态 / {s_meta["blocks"]} 条需求'
+                    f'（原文精确提取，未调用模型）')
+                logger.info(f'[PRD schema] 解析完成: {s_meta}')
+                return {
+                    'run_id': self.run_id, 'url': url, 'pages': s_pages,
+                    'warnings': warnings,
+                    'generation_meta': {
+                        'prompt_version': MODAO_EXTRACT_PROMPT_VERSION,
+                        'parser': 'prd_schema',
+                        'schema': s_meta.get('schema', ''),
+                        'document': s_meta.get('document', ''),
+                        'fusion_model': '',
+                        'fusion_temperature': EXTRACT_TEMPERATURE,
+                        'dual_fusion': bool(dual_fusion),
+                        'extracted_at': datetime.now().isoformat(timespec='seconds'),
+                    },
+                    'dual_fusion': bool(dual_fusion),
+                    'fused_requirements': s_fused,
+                }
+            warnings.append(
+                '检测到 PRD 结构标记（data-prd-schema）但未解析出有效条目，'
+                '已回退为通用文档结构解析')
+            logger.warning('[PRD schema] 有标记但解析出 0 条，回退通用兜底')
 
         # ⚠️ 2026-11-16：未知版式走通用文档兜底，不再直接判失败。
         # 历史上每个新 PRD 模板（1.2.20 / 1.3.0 / 1.3.10 / 1.3.14 / 1.3.16）都要改一次代码，
