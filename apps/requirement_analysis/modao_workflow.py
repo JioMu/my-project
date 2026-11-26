@@ -1928,6 +1928,10 @@ class ModaoWorkflow:
                 'visual_artifacts': p.get('visual_artifacts', []),
                 'screenshot_sha256': p.get('screenshot_sha256', ''),
                 'duplicate_of_page': p.get('duplicate_of_page'),
+                # 文档型来源标记（以前落库时被丢掉）：后续阶段/续读/重读要据此判断
+                # 「该页本来就没有视觉路」，否则会把它当成视觉识别失败的画布。
+                'prd_module': bool(p.get('prd_module')),
+                'generic_document': bool(p.get('generic_document')),
                 'extraction_warnings': p.get('extraction_warnings', []),
             } for p in all_pages],
             'dual_fusion': bool(dual_fusion),
@@ -1991,13 +1995,20 @@ class ModaoWorkflow:
         # len(attempted)=0 != len(valid)=N 恒成立 → 无论文档多完整都必然阻断。
         # 提取端早就预料到这点（见 _parse_prd_report 的注释），却没有同步改这里的
         # 判据，导致该格式「支持了但永远读不出来」。
-        # ⇒ 视觉相关校验一律只在"非 PRD"页面上做；PRD 页走纯文本语义。
-        prd_pages = [p for p in valid_pages if p.get('prd_module')]
-        vision_scope = [p for p in valid_pages if not p.get('prd_module')]
+        # ⇒ 视觉相关校验一律只在"有视觉路"的页面上做；文档页走纯文本语义。
+        # ⚠️ 2026-11-26：generic_document（未识别版式的通用文档兜底）同样是纯 HTTP 解析、
+        # 无截图无视觉，但之前只排除 prd_module →「V1.3.25」目录地址 11 个文档页全被判
+        # 视觉失败，报「视觉识别覆盖率不足…请检查视觉模型是否可用」（实测模型 HTTP 200 正常，
+        # 文案完全误导）。这与 PRD 页当初踩的是同一个坑，判据必须同步覆盖兜底路径。
+        doc_pages = [p for p in valid_pages
+                     if p.get('prd_module') or p.get('generic_document')]
+        prd_pages = doc_pages
+        vision_scope = [p for p in valid_pages
+                        if not (p.get('prd_module') or p.get('generic_document'))]
         if prd_pages:
             self._log(
-                f'检测到 {len(prd_pages)} 个 PRD 报告页：该来源为纯 HTTP 文本解析、'
-                f'不含截图与视觉识别，已跳过视觉覆盖率校验'
+                f'检测到 {len(prd_pages)} 个文档型页面（PRD 报告页/通用文档兜底）：'
+                f'该来源为纯 HTTP 文本解析、不含截图与视觉识别，已跳过视觉覆盖率校验'
             )
 
         attempted_pages = [p for p in vision_scope if p.get('vision_attempted')]
@@ -2220,6 +2231,8 @@ class ModaoWorkflow:
                 'visual_artifacts': p.get('visual_artifacts', []),
                 'screenshot_sha256': p.get('screenshot_sha256', ''),
                 'duplicate_of_page': p.get('duplicate_of_page'),
+                'prd_module': bool(p.get('prd_module')),
+                'generic_document': bool(p.get('generic_document')),
                 'extraction_warnings': p.get('extraction_warnings', []),
             })
         # 同步 fused_requirements 中目标画布的 source_pages 覆盖（保留其它）
