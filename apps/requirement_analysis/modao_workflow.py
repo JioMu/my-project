@@ -3259,8 +3259,16 @@ class ModaoWorkflow:
         return data.get('converged_conclusions') or []
 
     # ---------- 阶段2：需求澄清 ----------
-    @_timed_stage('阶段2 澄清')
-    def run_clarify(self):
+    @_timed_stage('阶段2 澄清(legacy 整批，已下线)')
+    def _legacy_run_clarify_batch(self):
+        """[DEPRECATED 2026-12-01] 旧的「全部画布拼接 + 60000 字符截断」实现。
+
+        已被下方 ``run_clarify``（逐画布）取代，保留仅为对照与临时回退，
+        **勿在新代码中调用**。它的问题（proto 135 事故）：
+          - 22 画布摘要 258,148 字符被截到 60000 → 只有前 ~5 页进了模型；
+          - 同时靠 location 文本猜归属，1~2 字画布名必然串台；
+          - 未匹配项被广播给所有画布，且 0 项也 mark_stage(2, done)。
+        """
         self.prototype.status = 'clarifying'
         self.prototype.save(update_fields=['status'])
         self._log('开始需求澄清（识别模糊/缺失/边界）...')
@@ -3517,6 +3525,303 @@ class ModaoWorkflow:
         self._advance_selected_pages(2)
         self._log('需求澄清完成（已按画布隔离归属写回各画布）')
         return out
+
+    # ---------- 阶段2：需求澄清（逐画布，2026-12-01 治本改造）----------
+    # 单画布原文注入上限：实测 #135 单页摘要最大 20.8k，原文同量级；30k 足够。
+    # 旧的 CLARIFY_SOURCE_MAX_CHARS=60000 是「所有画布总量」预算，80 画布时覆盖率约 6%，
+    # 本阶段已不再使用（常量仍服务于 legacy 分支，待其删除后可一并移除）。
+    CLARIFY_PAGE_SOURCE_MAX_CHARS = 30000
+
+    @staticmethod
+    def _clarify_items_of(page):
+        """取某画布已有的澄清项列表（解析失败按空列表，不抛异常）。"""
+        try:
+            v = json.loads(getattr(page, 'page_clarification', '') or '[]')
+        except Exception:
+            return []
+        return v if isinstance(v, list) else []
+
+    def _clarify_source_for_page(self, page) -> str:
+        """单画布澄清原文：**只用 ModaoPage 自身字段**，保证按行精确、绝不串台。
+
+        为什么不用 ``_source_text()``：它按 page_name 过滤 ``extracted_json``，
+        而本项目存在同名画布（#135 的 P5/P15 都叫「删除」），会让两页原文互相污染 ——
+        那正是旧版串台的一半成因。
+        """
+        parts = []
+        anno = (page.annotations or '').strip()
+        if anno and anno not in ('[]', '{}'):
+            parts.append('【批注/便利贴（本次需求增量核心，权重大）】：\n' + anno)
+        text = (page.text or '').strip()
+        if text:
+            parts.append('【画布 OCR / 背景底模文字（未被批注提及的固有文字非本次需求）】：\n' + text)
+        raw = '\n\n'.join(parts)
+        if len(raw) > self.CLARIFY_PAGE_SOURCE_MAX_CHARS:
+            raw = _trim_prompt_text(
+                raw, self.CLARIFY_PAGE_SOURCE_MAX_CHARS,
+                note=(f'\n\n（本画布原文共 {len(raw)} 字符，已按 '
+                      f'{self.CLARIFY_PAGE_SOURCE_MAX_CHARS} 字符预算截断；'
+                      f'未展示部分不得判定为"缺失"或"模糊"）'))
+        return raw
+
+    def _clarify_prompt(self, page, scope_text, source_text, scope_label,
+                        scope_note, converged_note=''):
+        """构造**单画布**澄清 prompt。审查规则与 legacy 版保持一致（legacy 待删除）。"""
+        return (
+            '你是一名严格、保守的需求审查员。你的任务不是补写需求，而是对照原始内容审查'
+            f'**单个画布**（P{page.page_no} {page.page_name}）中的模糊点、完成当前流程所必需但缺失的信息，以及功能边界。\n'
+            '本次只审查这一个画布：禁止引用其它画布的功能，也禁止把本画布的问题记到别的画布名下。\n\n'
+            f'===== {scope_label} =====\n{scope_text}\n===== 范围结束 =====\n\n'
+            '===== 本画布原始原型内容（仅用于证据核对与查漏） =====\n'
+            f'{source_text or "（本画布无原文，仅有结构化摘要）"}\n===== 原始内容结束 =====\n\n'
+            f'### 范围规则\n{scope_note}\n\n'
+            f'{converged_note}'
+            '### 审查规则\n'
+            '1. 每个问题必须能指向具体页面、标注、字段或结构化条目。\n'
+            '2. 原文已明确写出的内容不是缺失点，也不得拆成"模糊点"重复追问。尤其：当原文已清楚描述某交互行为，'
+            '其未写明的部分属于该行为/该控件的【标准实现细节】时，禁止就此生成澄清问题，直接采纳行业通用实现作为默认结论。'
+            '已明确的常见标准交互（均禁止追问）：\n'
+            '   (a) 关闭类："点击关闭或空白处，关闭弹窗"（含"不保存选择"）→ 关闭按钮的位置/样式、"X"是否为关闭按钮、'
+            '空白处的判定范围（弹窗外还是弹窗内非交互区）等均按行业惯例默认（点 X 或遮罩外区域=关闭并放弃未保存），不提问。\n'
+            '   (b) 滚动选择器/列表/日历类：当原文形如"默认选中【外面/当前展示的 X】"+"上下滚动可切换"+"往前最多 N 年/不展示未来"，'
+            '它就是一个【标准滚轮式/滚动式选择器】。此时：① 弹窗里"举例展示"的几个选项（如 7/8/9 月）只是当前上下文附近的快照，'
+            '不能当作"固定只展示这几项"来追问"是只展示最近几个月还是展示完整 N 年列表"——可滚动列表初始展示当前/附近选项本就是标准，'
+            '"往前最多 N 年"是滚动上边界，不是初始展示范围；② "默认选中外面展示的 X"+"上下滚动切换"已完整描述选中方式'
+            '（滚动即切换选中项、选中项跟随滚动位置），不得追问"滚动时自动选中居中项还是需用户点击某一行"——这是同一回事，'
+            '按行业惯例（滚轮选择器选中=当前位置）默认即可，不提问。\n'
+            '   (c) 默认/重置类：当原文写明"每次进入/每次打开/每次刷新都默认展示 X"这类带【全称量词】的默认行为时，'
+            '重置语义已被【每次】二字完整定义——无论用户此前做了什么选择、通过何种方式离开（切 Tab、返回上一页、刷新、关应用），'
+            '重新进入一律重置为默认值 X。此时不得追问"用户选择后离开再返回，是保持上次选择还是重置为默认"——'
+            '"保持上次选择"与"重置"根本不构成两种产品口径，原文已用"每次"拍板。同理，已写明的默认值/默认排序/默认选中，'
+            '其反向场景（用户改过后回到入口）按"重新应用默认值"默认，不提问。\n'
+            '3. 只有完成当前已确认流程确实必需、且原文未覆盖的信息，才能判为缺失点。\n'
+            '4. 如果结构化摘要遗漏了范围内的原文，audit_kind 写 "结构化遗漏"。\n'
+            '5. 如果结构化摘要中的表述在原文找不到依据，audit_kind 写 "结构化无依据"。\n'
+            '6. 仅当某处存在【两种及以上产品意义上不同的理解、且会直接影响测试用例设计】时，才作为模糊点提出；'
+            '标准控件（弹窗关闭、滚动选择器/列表/日历、开关、Tab、下拉、分页等）的默认交互方式不算模糊，'
+            '其未写明的细节按行业惯例默认，不提问；边界约束（如"最多往前 N 年""不展示未来"）是滚动/可选范围的上下限，'
+            '不是需要澄清的歧义点。已写明默认值、或带全称量词（每次/所有/一律/自动）的行为同样不构成歧义——量词本身就是产品拍板。\n'
+            '单纯"实现细节未写"不算模糊（实现细节按行业惯例默认，不提问）。边界值/默认值/排序规则/异常分支/'
+            '跨页面一致性等，仅在确实可能存在不同产品口径时才提，不得为找问题而放大。\n'
+            '7. 严格避免凭空编造，但允许在已确认范围内指出"待确认的合理假设"。\n'
+            '8. 质量优先于数量：只输出真正有价值、需要产品拍板的问题。若范围内确无值得提问的点，如实输出空数组；'
+            '严禁为凑数生成已由原文覆盖的低质量/显然问题（例如对已写明"点击关闭或空白处关闭弹窗"再追问关闭按钮细节）。\n\n'
+            '### 输出要求\n'
+            '**必须且仅**输出一个 JSON 数组，不要使用 markdown 代码块或附加说明。'
+            '数组每项字段如下：\n'
+            '- type: 仅限 "模糊点" / "缺失点" / "边界点"\n'
+            '- audit_kind: 仅限 "原文歧义" / "结构化遗漏" / "结构化无依据" / "信息缺失" / "边界不清"\n'
+            '- location: 具体页面、标注、字段或结构化条目\n'
+            '- evidence: 支持判断的简短原文；找不到直接依据时写 "未找到直接原文"\n'
+            '- issue: 客观描述问题，不得把推断写成事实\n'
+            '- suggested_question: 可由产品明确回答的单一问题\n'
+            '- priority: "高" / "中" / "低"\n'
+            '- impact: 受影响的测试场景或模块\n\n'
+            '示例（仅表示格式，不得复制内容）：\n'
+            '[{"type":"缺失点","audit_kind":"信息缺失","location":"登录页/密码字段",'
+            '"evidence":"原文仅写登录密码","issue":"密码规则未说明",'
+            '"suggested_question":"密码允许的长度和字符范围是什么？","priority":"中","impact":"登录校验"}]\n'
+            '反例（禁止输出，属于对已明确标准交互的冗余追问）：\n'
+            '[{"type":"模糊点","audit_kind":"原文歧义","location":"便利贴批注2/页面2",'
+            '"evidence":"原文已写：点击关闭或空白处，不保存选择，关闭弹窗","issue":"关闭按钮的具体位置和样式未明确",'
+            '"suggested_question":"弹窗中关闭按钮的具体位置和样式是什么？X 是否为关闭按钮？点击空白处的判定范围是弹窗外还是弹窗内非交互区？",'
+            '"priority":"中","impact":"弹窗关闭"}]'
+            '—— 这类问题原文已完整描述行为，关闭按钮/X/空白处均属标准实现，按行业惯例默认即可，禁止输出。\n'
+            '[{"type":"模糊点","audit_kind":"原文歧义","location":"便利贴批注3/页面2",'
+            '"evidence":"原文已写：默认选中外面展示的月份；上下滚动可以切换；往前最多可以三年，不展示未来月份",'
+            '"issue":"弹窗初始展示范围与滚动选中方式存在歧义","'
+            '"suggested_question":"弹窗打开时月份列表初始展示范围是什么（仅最近3个月还是完整3年列表）？滚动时是自动选中居中月份还是需要点击？",'
+            '"priority":"高","impact":"弹窗交互"}]'
+            '—— 这类问题把标准滚轮式选择器的"举例快照(7/8/9月)"误读为固定列表，把边界约束"往前最多3年"误读为初始展示范围，'
+            '又把"默认选中+滚动切换"拆成两种选中方式追问；均属标准控件行为，按行业惯例默认（可滚动列表、当前月预选、滚动即切换选中、上边界3年/无未来月），禁止输出。'
+            '[{"type":"模糊点","audit_kind":"原文歧义","location":"日历页面",'
+            '"evidence":"原文已写：每次进入日历默认展示当前月份","issue":"用户切换月份后离开再返回，月份是保持还是重置未明确",'
+            '"suggested_question":"用户选择历史月份后离开日历页面（如切换到其他Tab）再返回，月份和内容应保持上次选择还是重置为当前月份？",'
+            '"priority":"中","impact":"跨页面状态保持"}]'
+            '—— 原文"每次进入默认展示当前月份"中的【每次】已定义重置语义：无论切 Tab、返回还是刷新，重新进入一律重置为当前月，'
+            '"保持上次选择"与"重置"不构成两种产品口径，禁止输出。'
+        )
+
+    def _clarify_one_page(self, page, converged_note=''):
+        """对**单个画布**做澄清审查并写回 ``page.page_clarification``。
+
+        返回 ``{'count': n}`` 或 ``{'error': 原因}``；**不吞异常**（额度错误需由调用方中止整轮）。
+        关键：日志里的条数与落库内容同源（都取 ``len(items)``），
+        杜绝旧版「日志写 1 项、存的是 []」（生产 #100 的 P12/P16 就是这个症状）。
+        """
+        summary = (page.page_summary or '').strip()
+        source = self._clarify_source_for_page(page).strip()
+        if not summary and not source:
+            msg = '本画布既无结构化摘要也无原文，已跳过澄清（避免凭空编造问题）'
+            self._log(f'  ⚠️ [P{page.page_no} {page.page_name}] {msg}')
+            page.mark_stage(2, status='failed', log=msg, error=msg)
+            page.save(update_fields=['current_stage', 'stage_status', 'work_log', 'error_message'])
+            return {'error': 'no_requirement_source'}
+        if summary:
+            scope_text, scope_label = summary, '本画布已确认的结构化范围'
+            scope_note = ('结构化摘要是本阶段的需求范围边界。原始内容仅用于验证摘要是否有遗漏或无依据表述；'
+                          '不要针对摘要中已经排除、标记不做或超出范围的功能提问。')
+        else:
+            scope_text, scope_label = source, '本画布原文（尚无结构化摘要）'
+            scope_note = '当前没有独立的结构化摘要，请直接基于原始内容审查。'
+        prompt = self._clarify_prompt(page, scope_text, source, scope_label, scope_note, converged_note)
+        out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0)
+        stripped = _extract_block(out, 'json')
+        if not stripped:
+            stripped = _extract_block(out, None)
+        raw_to_parse = stripped or out or ''
+        items = None
+        try:
+            items = json.loads(raw_to_parse)
+        except Exception:
+            try:
+                last_brace = raw_to_parse.rfind('},')
+                if last_brace != -1:
+                    items = json.loads(raw_to_parse[:last_brace + 1] + '\n]')
+            except Exception:
+                items = None
+        if not isinstance(items, list):
+            # 解析不出数组 = 本画布**没有被有效审查**，绝不能静默标 done
+            msg = '澄清输出无法解析为 JSON 数组（模型未按要求输出，本画布未完成审查）'
+            self._log(f'  ✗ [P{page.page_no} {page.page_name}] {msg}；原始输出片段：'
+                      f'{(out or "")[:120]}')
+            page.mark_stage(2, status='failed', log=msg, error=msg)
+            page.save(update_fields=['current_stage', 'stage_status', 'work_log', 'error_message'])
+            return {'error': 'invalid_json'}
+        items = [x for x in items if isinstance(x, dict)]
+        invalid = 0
+        for it in items:
+            it['evidence_valid'] = _validate_evidence(it.get('evidence'), source or scope_text)
+            invalid += 0 if it['evidence_valid'] else 1
+        if invalid:
+            self._log(f'  [P{page.page_no} {page.page_name}] 澄清证据校验：'
+                      f'{invalid}/{len(items)} 项未能在本画布原文中定位（标记 evidence_valid=false）')
+        page.page_clarification = json.dumps(items, ensure_ascii=False, indent=2) if items else '[]'
+        page.mark_stage(
+            2, status='done',
+            log=(f'澄清完成（{len(items)} 项）' if items
+                 else '澄清完成（0 项）：本画布已审查、无待确认项'),
+        )
+        page.save(update_fields=['page_clarification', 'current_stage', 'stage_status',
+                                 'work_log', 'error_message'])
+        return {'count': len(items)}
+
+    def _merge_page_clarification(self) -> str:
+        """把各画布澄清项合并成全局视图（人工确认、指纹、导出用），**不送模型**。
+
+        按 (location, issue/suggested_question) 去重，避免同一问题在多画布重复出现。
+        """
+        merged, seen = [], set()
+        for p in self.prototype.pages.order_by('page_no'):
+            for it in self._clarify_items_of(p):
+                if not isinstance(it, dict):
+                    continue
+                key = (
+                    str(it.get('location') or '').strip(),
+                    str(it.get('issue') or it.get('suggested_question') or '').strip(),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(it)
+        return json.dumps(merged, ensure_ascii=False, indent=2) if merged else '[]'
+
+    @_timed_stage('阶段2 澄清')
+    def run_clarify(self):
+        """阶段2：**逐画布**审查 模糊点/缺失点/边界点，结果写回各画布 page_clarification。
+
+        为什么必须逐画布（2026-12-01，proto 135 事故）：
+          - 旧实现把全部选中画布的 page_summary 拼成一个字符串，再按
+            CLARIFY_SOURCE_MAX_CHARS=60000 截断。实测 22 画布摘要 258,148 字符
+            → 只有前 ~5 页进了模型，P9~P22 完全没被审查，却仍 mark_stage(2, done)；
+            按同比例 80 画布的覆盖率仅约 6%。
+          - 整批模式只能靠 location 文本猜归属：本任务里 1~2 字的画布名
+            （"删除"/"置顶"/"编辑"/"日期"）必然互串；未匹配项还会被广播给所有画布。
+          - 逐画布后：输入只有本画布摘要+原文（实测单页 ≤21k，预算永不触发）、
+            写回天然精确、"0 项"就是本画布确实没有待确认项。
+
+        增量语义：
+          - 任务级运行：跳过**已有真实条目**的画布。注意 ``'[]'`` 不算已澄清 ——
+            旧版留下的 `'[]' + done` 恰恰是最需要重跑的那批（否则永远补不上）；
+          - 画布级运行（构造时传了 page_ids）：对指定画布**强制重跑**，便于单画布修复。
+        """
+        self.prototype.status = 'clarifying'
+        self.prototype.save(update_fields=['status'])
+        self._log('开始需求澄清（逐画布独立审查）...')
+        pages = list(self._target_pages_qs())
+        if not pages:
+            self._log('没有可选画布，澄清中止')
+            self.prototype.status = 'extracted'
+            self.prototype.save(update_fields=['status'])
+            return '[]'
+
+        force = bool(getattr(self, 'page_ids', None))
+        converged_note = ''
+        converged = self._converged_conclusions()
+        if converged:
+            converged_note = (
+                '\n### 已收敛结论（阶段1已按默认假设确定，直接采纳、不得重复追问）\n'
+                + json.dumps(converged, ensure_ascii=False) + '\n\n')
+
+        ok_pages, failed_pages, skipped = [], [], []
+        quota_msg = ''
+        for p in pages:
+            pid = getattr(self.prototype, 'id', None)
+            if pid and TERMINATE_REQUESTED.get(pid):
+                TERMINATE_REQUESTED.pop(pid, None)
+                self._log('收到用户终止信号，提前停止（已完成画布的澄清已保留，可重新运行续跑）')
+                break
+            existing = self._clarify_items_of(p)
+            if existing and not force:
+                skipped.append(p)
+                self._log(f'  ⏭ 跳过已澄清画布 [P{p.page_no} {p.page_name}]'
+                          f'（已有 {len(existing)} 项）')
+                continue
+            from django.db import close_old_connections
+            close_old_connections()          # 长循环，避免长期占用 MySQL 连接
+            self._log(f'  ▶ 澄清画布 [P{p.page_no} {p.page_name}] ...')
+            try:
+                res = self._clarify_one_page(p, converged_note)
+            except Exception as e:
+                quota = _is_quota_error(e)
+                msg = _quota_error_message(e) if quota else str(e)[:200]
+                logger.error('画布[%s]澄清失败: %s', p.page_name, e)
+                self._log(f'  ✗ 画布 [P{p.page_no} {p.page_name}] 澄清失败: {e}')
+                try:
+                    p.mark_stage(2, status='failed', log=f'澄清失败：{msg}', error=msg)
+                    p.save(update_fields=['current_stage', 'stage_status',
+                                          'work_log', 'error_message'])
+                except Exception:
+                    pass
+                failed_pages.append((p, 'quota_exceeded' if quota else msg))
+                if quota:
+                    quota_msg = msg
+                    break
+                continue
+            if res.get('error'):
+                failed_pages.append((p, res['error']))
+                continue
+            ok_pages.append(p)
+            self._log(f'  ✔ 画布 [P{p.page_no} {p.page_name}] 澄清完成'
+                      f'（{res.get("count", 0)} 项）')
+
+        merged = self._merge_page_clarification()
+        self.prototype.clarification_log = merged
+        self.prototype.status = 'extracted'
+        self.prototype.current_stage = 2
+        self.prototype.save(update_fields=['clarification_log', 'status', 'current_stage'])
+        if quota_msg:
+            self.prototype.error_message = quota_msg
+            self.prototype.save(update_fields=['error_message'])
+        # 只推进**成功**的画布；失败保持 failed、跳过保持原状态，避免"0 项也标已澄清"
+        if ok_pages:
+            self._advance_selected_pages(2, pages=ok_pages)
+        if failed_pages:
+            self._log('未产出澄清的画布：'
+                      + '、'.join(f'{_p.page_name}（{_r}）' for _p, _r in failed_pages))
+        self._log(f'需求澄清完成（本次执行 {len(ok_pages)} 张，增量跳过 {len(skipped)} 张，'
+                  f'失败 {len(failed_pages)} 张）')
+        return merged
 
     # ---------- 阶段3：用例设计（核心）----------
     def run_design(self):
