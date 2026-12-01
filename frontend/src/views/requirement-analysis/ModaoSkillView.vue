@@ -2728,10 +2728,53 @@ export default {
       }
       return { ok: true, forceRun: false }
     },
+    /** JSON 数组长度（解析失败按 0 计，不因脏数据阻塞提交） */
+    countJsonArray(raw) {
+      if (!raw) return 0
+      try {
+        const v = JSON.parse(raw)
+        return Array.isArray(v) ? v.length : 0
+      } catch (e) {
+        return 0
+      }
+    },
+    /** 统计本次目标画布已有产物：任务级运行不带 page_ids，目标 = 所有已勾选画布 */
+    countExistingArtifacts(action) {
+      const key = action === 'design' ? 'page_testpoints_json' : 'page_testcases_json'
+      const pages = (this.proto && this.proto.pages) || []
+      let hitPages = 0
+      let total = 0
+      for (const p of pages) {
+        if (!p.selected || p._delete) continue
+        const n = this.countJsonArray(p[key])
+        if (n > 0) {
+          hitPages += 1
+          total += n
+        }
+      }
+      return { hitPages, total }
+    },
     async runStage(action, extra = {}) {
       if (this.busy) return
       const guard = await this.checkRunningBeforeSubmit()
       if (!guard.ok) return
+      // 重跑覆盖预警（2026-12-01）：后端 modao_design 只把 is_rerun 写进工作日志，
+      // 前端此前没消费；任务级运行时目标是一整批画布，覆盖范围更容易被低估。
+      if (['design', 'generate-cases'].includes(action)) {
+        const { hitPages, total } = this.countExistingArtifacts(action)
+        if (hitPages) {
+          const label = action === 'design' ? '测试点' : '测试用例'
+          try {
+            await this.$confirm(
+              `已勾选的 ${hitPages} 个画布已有 ${total} 条${label}，本次会整批重新生成并覆盖这些内容（不是续跑）。\n\n是否继续？`,
+              `将覆盖已有${label}`,
+              { type: 'warning', confirmButtonText: '继续重跑', cancelButtonText: '取消' }
+            )
+          } catch (e) {
+            return
+          }
+        }
+      }
       this.busy = true
       try {
         await request({

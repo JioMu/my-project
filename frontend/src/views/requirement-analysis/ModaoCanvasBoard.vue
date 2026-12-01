@@ -779,6 +779,37 @@ export default {
         return false
       }
     },
+    /**
+     * 重跑覆盖预警（2026-12-01）：
+     * 后端 modao_design 会算 is_rerun / rerun_page_count / rerun_testpoint_count 并写工作日志，
+     * 但前端此前完全没消费这些字段 —— 用户点下去之前看不到"会覆盖多少条已有产物"，
+     * 实测 proto 111 在 26 分钟内对同一画布完整跑了两轮（约 82 万 token）。
+     */
+    async confirmOverwrite(pageIds, action) {
+      if (!['design', 'generate-cases'].includes(action)) return true
+      const artifactKey = action === 'design' ? 'page_testpoints_json' : 'page_testcases_json'
+      const label = action === 'design' ? '测试点' : '测试用例'
+      const hits = []
+      for (const id of pageIds) {
+        const p = this.pages.find(x => x.id === id)
+        if (!p) continue
+        const n = this.parseArr(p[artifactKey]).length
+        if (n > 0) hits.push({ name: this.canvasLabel(p), n })
+      }
+      if (!hits.length) return true
+      const total = hits.reduce((a, b) => a + b.n, 0)
+      const who = hits.length === 1 ? `画布「${hits[0].name}」` : `${hits.length} 个画布`
+      try {
+        await this.$confirm(
+          `${who}已有 ${total} 条${label}，本次是「重新生成」而不是「续跑」，会整批覆盖这些内容。\n\n是否继续？`,
+          `将覆盖已有${label}`,
+          { type: 'warning', confirmButtonText: '继续重跑', cancelButtonText: '取消' }
+        )
+        return true
+      } catch (e) {
+        return false
+      }
+    },
     async runCanvasStage(action, page) {
       if (this.busy) return
       if (!(await this.ensureRequirementReady(page, action))) {
@@ -820,6 +851,9 @@ export default {
           return false
         }
       }
+      // 再确认"会不会覆盖已有产物"：与上面的"正在运行"是两个不同风险，
+      // 用户可能确实想重跑，但必须知道这次不是续跑。
+      if (!(await this.confirmOverwrite(pageIds, action))) return false
       this.busy = true
       try {
         await request({

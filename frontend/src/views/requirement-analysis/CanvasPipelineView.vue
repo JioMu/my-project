@@ -212,8 +212,105 @@ export default {
     selectCanvas(p) {
       this.activeCanvasId = p.id
     },
+    /** 运行时长展示：<60s 显示秒，否则显示分（避免「生成中 420 秒」这种读起来费劲的文案） */
+    fmtElapsed(sec) {
+      const s = Math.max(0, Number(sec) || 0)
+      if (s < 60) return `${Math.round(s)} 秒`
+      const m = Math.floor(s / 60)
+      const r = Math.round(s % 60)
+      return r ? `${m} 分 ${r} 秒` : `${m} 分`
+    },
+    /**
+     * 提交前先问后端实时运行状态（GET /running/）。
+     * 本页 isRunning 依赖 3 秒轮询回填的 proto.status / stage_status，
+     * 刚点完那几秒按钮仍可点，连点会重复给同一画布起线程
+     * （画布板 ModaoCanvasBoard 早已有这套拦截，本页此前漏了，只能靠后端 409 兜）。
+     * 探测失败不阻塞，交给后端 409 兜底。
+     */
+    async checkRunningBeforeSubmit(pageIds) {
+      let state
+      try {
+        const res = await request({ url: `${this.base()}/${this.protoId}/running/`, method: 'get' })
+        state = res.data || {}
+      } catch (e) {
+        return { ok: true, forceRun: false }
+      }
+      const runningMap = {}
+      for (const r of (state.running_pages || [])) runningMap[String(r.page_id)] = r.elapsed_sec || 0
+      const busyIds = pageIds.filter(id => runningMap[String(id)] !== undefined)
+      const protoRunning = state.proto_running
+      if (!busyIds.length && !protoRunning && state.can_start !== false) {
+        return { ok: true, forceRun: false }
+      }
+      let tip
+      if (protoRunning) {
+        tip = `该任务正在全量生成中（已运行 ${this.fmtElapsed(protoRunning.elapsed_sec)}），`
+          + '全量运行已覆盖所有画布，单独再跑只会重复消耗模型额度。'
+      } else if (busyIds.length) {
+        const names = busyIds.map(id => {
+          const p = this.pages.find(x => x.id === id)
+          return p ? (p.page_name || ('P' + p.page_no)) : ('#' + id)
+        })
+        const maxSec = Math.max(...busyIds.map(id => runningMap[String(id)] || 0))
+        tip = `${names.join('、')} 正在生成中（已运行 ${this.fmtElapsed(maxSec)}）。`
+          + '同一画布并行跑多份不会更快，只会重复消耗模型额度、产物互相覆盖。'
+      } else {
+        tip = `任务状态为「${state.status || '运行中'}」，可能仍有线程在跑。`
+      }
+      try {
+        await this.$confirm(
+          tip + '若确认原线程已中断（如容器重启），可选择强制重跑。',
+          '画布正在运行',
+          { type: 'warning', confirmButtonText: '强制重跑', cancelButtonText: '知道了' }
+        )
+        return { ok: true, forceRun: true }
+      } catch (e) {
+        return { ok: false, forceRun: false }
+      }
+    },
+    /**
+     * 重跑覆盖预警（2026-12-01）：后端 modao_design 会算 is_rerun / rerun_page_count
+     * 并写进工作日志，但那是"事后可见"；用户点下去之前并不知道会把已有产物整批覆盖
+     * （实测 proto 111 在 26 分钟内对同一画布完整跑了两轮）。
+     */
+    async confirmOverwrite(pageIds, action) {
+      const artifactKey = action === 'design' ? 'page_testpoints_json' : 'page_testcases_json'
+      const label = action === 'design' ? '测试点' : '测试用例'
+      const hits = []
+      for (const id of pageIds) {
+        const p = this.pages.find(x => x.id === id)
+        if (!p) continue
+        const n = this.parseArr(p[artifactKey]).length
+        if (n > 0) hits.push({ name: p.page_name || ('P' + p.page_no), n })
+      }
+      if (!hits.length) return true
+      const total = hits.reduce((a, b) => a + b.n, 0)
+      const who = hits.length === 1 ? `画布「${hits[0].name}」` : `${hits.length} 个画布`
+      try {
+        await this.$confirm(
+          `${who}已有 ${total} 条${label}，本次是「重新生成」而不是「续跑」，会整批覆盖这些内容。\n\n是否继续？`,
+          `将覆盖已有${label}`,
+          { type: 'warning', confirmButtonText: '继续重跑', cancelButtonText: '取消' }
+        )
+        return true
+      } catch (e) {
+        return false
+      }
+    },
+    /** 提交成功后立刻本地标记运行态：轮询 3 秒后才回填，否则这几秒内按钮还是可点的 */
+    markRunningLocal(pageIds, action) {
+      const statusMap = {
+        struct: 'structuring', clarify: 'clarifying',
+        design: 'designing', 'generate-cases': 'designing',
+      }
+      if (this.proto) this.proto.status = statusMap[action] || 'designing'
+      this.pages = this.pages.map(p => (
+        pageIds.includes(p.id) ? { ...p, stage_status: 'extracting' } : p
+      ))
+    },
     async runStage(action) {
       if (this.busy || !this.activeCanvas) return
+      const pageIds = [this.activeCanvas.id]
       // ③④依赖①结构化摘要，缺失时先提示（否则需求输入为空，模型容易顺着知识库编无关内容）
       if (['design', 'generate-cases'].includes(action) && !(this.activeCanvas.page_summary || '').trim()) {
         try {
@@ -228,17 +325,22 @@ export default {
           return
         }
       }
+      const guard = await this.checkRunningBeforeSubmit(pageIds)
+      if (!guard.ok) return
+      if (!(await this.confirmOverwrite(pageIds, action))) return
       this.busy = true
       try {
         await request({
           url: `${this.base()}/${this.protoId}/${action}/`,
           method: 'post',
-          data: { page_ids: [this.activeCanvas.id] },
+          data: { page_ids: pageIds, ...(guard.forceRun ? { force_run: true } : {}) },
         })
+        this.markRunningLocal(pageIds, action)
         this.$message.success(`已启动「${this.stageMeta(this.activeCanvas.current_stage, this.activeCanvas.stage_status).label}」独立运行`)
         this.startPoll()
       } catch (e) {
-        this.$message.error('启动失败：' + (e.response?.data?.detail || e.message))
+        const st = e.response?.status
+        this.$message.error((st === 409 ? '未启动：' : '启动失败：') + (e.response?.data?.detail || e.message))
       } finally {
         this.busy = false
       }
