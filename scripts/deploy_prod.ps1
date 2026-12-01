@@ -280,6 +280,12 @@ if ($needBackend) {
 }
 
 # ---------- 2. 后端 ----------
+# ⚠️ 2026-12-01 修正：这一段此前没有被 $needBackend 包住，`-FrontendOnly` 也会重建镜像并
+# Recreate 后端容器（部署计划里却显示"后端: False"）。
+# 更危险的是"运行中任务保护"写的是 `if ($needBackend -and -not $SkipRunningCheck)` ——
+# 于是"只发前端"会在**完全不检查**的情况下重启后端，把正在跑的需求分析/测试点/用例线程
+# 静默杀掉（与 2026-11-16 那次事故同因，只是触发入口更隐蔽）。
+if ($needBackend) {
 if ($HotPatch) {
     Write-Step '后端代码热更新（tar + docker cp + restart，不重建镜像）'
     $tar = '_deploy_sync.tar'
@@ -356,6 +362,7 @@ if (-not $needFrontend) {
             }
         }
     }
+}
 }
 
 # ---------- 3. 前端 ----------
