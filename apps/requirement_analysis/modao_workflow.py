@@ -76,6 +76,29 @@ CLARIFY_SOURCE_MAX_CHARS = 60000  # 阶段2 审查用原文/摘要上限（实�
 SPLIT_SUMMARY_MAX_CHARS = 60000   # P1 模块拆分注入的摘要上限（多画布合并视图实测 28~57 万字符）
 PROMPT_WARN_CHARS = 60000         # 单次 prompt 字符数告警阈值（中文约 4 万 token）
 
+# 代码指纹缓存：进程内只算一次（本文件内容 md5 前 8 位）
+_CODE_REV_CACHE = None
+
+
+def _code_rev() -> str:
+    """当前 workflow 代码的短指纹，写进 ``[GEN_META]`` 日志。
+
+    为什么需要（2026-12-01）：排查「同一份数据跑出两套结果」时，日志里只有
+    analyzer/writer/temperature/scope，**看不出执行进程加载的是哪一版代码**。
+    实测 proto 135 的画布「预设纪念日」跑了 8 个子模块 / 35 次调用（41 万 token），
+    而当前代码用同样参数只会跑 1 个模块（本画布只有 8 条 fused，不到 12 条细分阈值）——
+    差异来自另一台机器上的旧代码，但当时的日志完全看不出来。加指纹后一条
+    ``[GEN_META]`` 即可定位，不用再逐容器比 md5。
+    """
+    global _CODE_REV_CACHE
+    if _CODE_REV_CACHE is None:
+        try:
+            with open(__file__, 'rb') as fh:
+                _CODE_REV_CACHE = hashlib.md5(fh.read()).hexdigest()[:8]
+        except Exception:            # noqa: BLE001  只用于排查，取不到不影响主流程
+            _CODE_REV_CACHE = 'unknown'
+    return _CODE_REV_CACHE
+
 
 def _trim_prompt_text(text: str, max_chars: int, note: str = '') -> str:
     """按**行边界**把要注入 prompt 的长文本截到 max_chars，并标注"已截断"。
@@ -2809,12 +2832,39 @@ class ModaoWorkflow:
                 out.append(mod)
                 continue
 
-            # 按 source_pages 首个来源页聚类（删除/添加/编辑/分享/切换模板...）
+            # 按来源页聚类（删除/添加/编辑/分享/切换模板...）
+            # 单画布模式优先用**本画布**当 key（2026-12-01）：一条 fused 的 source_pages
+            # 可能有多个（如 ['创建成员·默认状态','创建成员·已选资产']），直接取 [0]
+            # 会把它归到别的画布名下，随后被下面的 owned 过滤丢掉 —— 内容白丢。
             groups = {}
             for r in rel:
-                pages = r.get('source_pages') or []
-                key = str(pages[0]) if isinstance(pages, list) and pages else '其他'
+                pages = [str(s) for s in (r.get('source_pages') or [])]
+                key = None
+                if page_names:
+                    own = [p for p in pages if p in page_names]
+                    if own:
+                        key = own[0]
+                if key is None:
+                    key = pages[0] if pages else '其他'
                 groups.setdefault(key, []).append(r)
+
+            # 单画布模式只保留**本画布**来源的子模块（2026-12-01）：
+            # 细分判据是"含本画布的 fused 条数"，但聚类 key 取 source_pages[0]，
+            # 它可能是同模块下的**别的画布**。不裁剪就会拆出别人的子模块，
+            # 而这些子模块在本画布下取不到 fused（交集为空）→ 走「退回全模块」兜底 →
+            # 白跑 N×4 次调用。实测 proto 135「预设纪念日」：8 个子模块 / 35 次调用 /
+            # 41.5 万 token，其实本画布只有 8 条 fused，压根不该细分。
+            if page_names:
+                owned = {k: v for k, v in groups.items() if k == '其他' or k in page_names}
+                dropped = [k for k in groups if k not in owned]
+                if dropped:
+                    self._log(f'  ⚠️ 模块[{name}] 细分时丢弃 {len(dropped)} 个属于其它画布的子模块'
+                              f'（{"、".join(dropped)}），只保留本画布来源')
+                groups = owned
+                if len(groups) <= 1:
+                    # 本画布只占一个来源页（或全被丢弃）→ 无需细分，按原模块跑
+                    out.append(mod)
+                    continue
 
             # 生成子模块：父模块名 + 来源页作为子模块标识
             sub_modules = []
@@ -4209,7 +4259,8 @@ class ModaoWorkflow:
             f'[GEN_META] prompt_version={MODAO_DESIGN_PROMPT_VERSION} '
             f'analyzer={getattr(self.analyzer_config, "model_name", "") or "-"} '
             f'writer={getattr(self.writer_config, "model_name", "") or "-"} '
-            f'temperature=0 scope={"canvas:" + page.page_name if page is not None else "all-selected"}')
+            f'temperature=0 scope={"canvas:" + page.page_name if page is not None else "all-selected"} '
+            f'code_rev={_code_rev()}')
         summary_is_fallback = False
         if page is not None:
             summary_text = page.page_summary or ''
