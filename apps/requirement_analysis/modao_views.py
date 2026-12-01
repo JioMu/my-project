@@ -120,6 +120,8 @@ _CONTAINER_START_TIME = _dt.datetime.now()
 from apps.requirement_analysis.modao_runlock import (
     acquire_page_runs as _acquire_page_runs,
     acquire_proto_run as _acquire_proto_run,
+    is_run_alive as _is_run_alive,
+    purge_dead_runs as _purge_dead_runs,
     release_page_runs as _release_page_runs,
     release_proto_run as _release_proto_run,
     release_runs as _release_runs,
@@ -217,8 +219,12 @@ def _lock_run_or_409(request, proto, action, page_ids):
 def _recover_stale_designing(proto):
     """自动回收「状态还写着运行中、其实已经没有线程」的僵尸任务。
 
-    判据（2026-11-24 重构）——两条同时成立：
-      ① **无任何运行锁**：锁在视图入口同步获取，线程活着锁就在；容器重启/进程崩溃后锁必然为空；
+    判据（2026-11-30 修正）——两条同时成立：
+      ① **无持有者存活的运行锁**：锁在视图入口同步获取，线程活着锁就在。
+         ⚠️ 不能直接判"key 里有没有锁"：Redis 是独立容器，后端重启不会清空锁，
+         上一个进程的锁会残留（2026-11-30 proto 110 实例）。
+         也不能只看 ``boot``：同容器内 shell/运维脚本的活锁 boot 也不同（2026-12-01 踩到）。
+         故统一走 ``is_run_alive``：boot 相同 → 活；同机 → ``os.kill(pid, 0)`` 探活。
       ② **心跳停止 ≥ STALE_IDLE_SECONDS**：updated_at 由 ``ModaoWorkflow._log`` 在每条日志时刷新。
 
     为什么不再用「30 分钟无更新」当唯一判据：
@@ -233,12 +239,23 @@ def _recover_stale_designing(proto):
     from django.utils import timezone
     if proto.status not in RUNNING_STATUSES or not proto.updated_at:
         return False
-    # 有锁 = 线程还活着：即便长时间没写日志（正处于一次长模型调用），也不能判死
-    if _running_proto_run(proto.pk) or _running_page_runs(proto.pk):
+    # 有锁 = 线程还活着：即便长时间没写日志（正处于一次长模型调用），也不能判死。
+    # ⚠️ 但"有锁"必须是**持有者还活着**的锁（2026-11-30 修正）：
+    # Redis 是独立容器，后端容器重启不会清空锁；旧线程已死，锁却还在 key 里，
+    # 只看"有锁"就会把僵尸任务判成活着（实测 proto 110：容器重启后 2 条画布锁残留，
+    # 状态卡 designing、心跳停在重启前，重跑还被 409 挡住，只能干等 6 小时兜底）。
+    # 存活判定交给 ``is_run_alive``：本进程 boot → 活；同机 → 探 pid；
+    # 不能只看 boot（同容器内 shell/运维脚本的活锁 boot 也不同，会被误判成遗留）。
+    proto_run = _running_proto_run(proto.pk)
+    page_runs = _running_page_runs(proto.pk)
+    runs = ([proto_run] if proto_run else []) + list(page_runs)
+    if any(_is_run_alive(r) for r in runs):
         return False
     elapsed = (timezone.now() - proto.updated_at).total_seconds()
     if elapsed < STALE_IDLE_SECONDS:
         return False
+    # 判定死亡后再清锁：顺序不能反——先清锁会让心跳判据之外的并发请求抢到锁重新跑起来
+    purged = _purge_dead_runs(proto.pk)
     wl_tail = (proto.work_log or '')[-150:]
     proto.status = 'failed'
     proto.error_message = (
@@ -246,8 +263,8 @@ def _recover_stale_designing(proto):
         f'通常由线程异常退出或容器重启导致，可直接重新触发该阶段。最后日志：{wl_tail}'
     )
     proto.save(update_fields=['status', 'error_message'])
-    logger.warning('[stale-run] proto %d 状态残留运行态、无锁且心跳停了 %.0fs，已回收为 failed',
-                   proto.id, elapsed)
+    logger.warning('[stale-run] proto %d 状态残留运行态、无本进程锁且心跳停了 %.0fs，'
+                   '已回收为 failed（清理遗留锁 %d 条）', proto.id, elapsed, purged)
     return True
 
 
@@ -1289,9 +1306,37 @@ def modao_design(request, pk):
                         request.data.get('writer_config_id'),
                         request.data.get('embedder_config_id'))
 
+    # 重跑可见性（2026-11-30）：同一画布已有测试点时，本次是「重跑覆盖」而非「续跑」。
+    # 实测 proto 111 在 26 分钟内对「分享角色码·公共规则」完整跑了两轮 15 个模块
+    # （约 82 万 token 白烧）。这里**不阻断**（重跑可能是用户有意为之，比如改了澄清），
+    # 但把"会覆盖多少条"写进响应与任务日志，避免"以为在续跑、其实在重算"。
+    rerun_note = ''
+    rerun_desc = ''
+    rerun_pages = 0
+    rerun_points = 0
+    if page_ids:
+        try:
+            existing = ModaoPage.objects.filter(
+                prototype=proto, id__in=page_ids).exclude(page_testpoints_json='')
+            rerun_pages = existing.count()
+            for _p in existing:
+                try:
+                    rerun_points += len(json.loads(_p.page_testpoints_json or '[]'))
+                except Exception:
+                    pass
+            if rerun_pages:
+                # 两句分开：rerun_desc 给日志（独立完整句），rerun_note 给响应 detail（分号衔接）。
+                rerun_desc = (f'{rerun_pages} 个画布已有测试点（合计 {rerun_points} 条），'
+                              f'本次将重新生成并覆盖')
+                rerun_note = '；' + rerun_desc
+        except Exception as _re:
+            logger.warning(f'[design] 重跑检测失败（忽略）: {_re}')
+
     def job():
         try:
             wf = _build_wf(proto, a_id, w_id, e_id, page_ids=page_ids)
+            if rerun_note:
+                wf._log(f'⚠️ 重跑提示：{rerun_desc}')
             # 禅道缺陷增量同步（2026-11-17，画布级召回注入的数据底座）：
             # 增量秒级完成；失败仅记日志并降级为上次库，不阻塞生成
             try:
@@ -1306,7 +1351,12 @@ def modao_design(request, pk):
             _release_runs(lock_keys)
 
     threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
-    return Response({'detail': '测试点合并已启动（模块拆分→测试点→风险→PCI→三路合并）'})
+    return Response({
+        'detail': '测试点合并已启动（模块拆分→测试点→风险→PCI→三路合并）' + rerun_note,
+        'rerun_page_count': rerun_pages,
+        'rerun_testpoint_count': rerun_points,
+        'is_rerun': bool(rerun_pages),
+    })
 
 
 @api_view(['POST'])

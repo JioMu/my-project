@@ -34,6 +34,7 @@ warning，之后 30 秒内不再重试，避免每个请求都去等连接超时
 import json
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -47,6 +48,23 @@ except Exception:                                    # pragma: no cover - 依赖
 
 PAGE_RUN_STALE_SECONDS = 6 * 3600    # 脏锁兜底：超过这个时长视为线程已死
 PROTO_RUN_STALE_SECONDS = 6 * 3600
+
+# 执行者身份（2026-11-30）：锁记录里带 ``boot`` / ``host`` / ``pid``，
+# 用来判断"这条锁的持有者是否还活着"。
+#
+# 为什么必须要它：Redis 是独立容器，**后端容器重启不会清空锁**。
+# 重启后旧线程已死，但 lock 还在 key 里，``_recover_stale_designing`` 的
+# "有锁 = 线程还活着" 判据就会失效 → 任务永远卡在 designing，
+# 而且用户点重跑还会被 409 挡（只能干等 6 小时兜底）。
+#
+# ⚠️ 只用 boot 判断是不够的（2026-12-01 踩到）：boot 只能区分"是不是本进程"，
+# 同容器里**另一个活进程**（manage.py shell / 运维脚本）持的锁 boot 也不同，
+# 会被误判成"上一进程遗留"而被清掉，导致同一画布并发跑。
+# 所以补 host + pid：同机可用 ``os.kill(pid, 0)`` 真实探测存活。
+BOOT_ID = uuid.uuid4().hex
+BOOT_MS = int(time.time() * 1000)
+_HOST = socket.gethostname()
+_PID = os.getpid()
 
 _KEY_PREFIX = 'testhub:modao'
 _PROTO_RUN_KEY = _KEY_PREFIX + ':proto_runs'          # hash: field=proto_id
@@ -289,6 +307,7 @@ def acquire_page_runs(proto_id, page_ids, action, force=False):
         args.extend([str(pid), json.dumps({
             'action': action or '', 'started_ms': now_ms,
             'thread': threading.current_thread().name, 'token': token,
+            'boot': BOOT_ID, 'host': _HOST, 'pid': _PID,
         })])
     try:
         raw = client.eval(_LUA_ACQUIRE, 1, key, *args)
@@ -318,6 +337,7 @@ def acquire_proto_run(proto_id, action, force=False):
             str(proto_pk), json.dumps({
                 'action': action or '', 'started_ms': now_ms,
                 'thread': threading.current_thread().name, 'token': token,
+                'boot': BOOT_ID, 'host': _HOST, 'pid': _PID,
             })]
     try:
         raw = client.eval(_LUA_ACQUIRE, 1, _PROTO_RUN_KEY, *args)
@@ -391,7 +411,9 @@ def running_page_runs(proto_id):
         if elapsed >= PAGE_RUN_STALE_SECONDS:
             expired.append(field)
             continue
-        out.append({'page_id': page_id, 'action': rec.get('action') or '', 'elapsed_sec': max(0, elapsed)})
+        out.append({'page_id': page_id, 'action': rec.get('action') or '',
+                    'elapsed_sec': max(0, elapsed), 'boot': rec.get('boot') or '',
+                    'host': rec.get('host') or '', 'pid': rec.get('pid')})
     if expired:
         try:
             client.hdel(key, *expired)          # 顺手清理脏锁，避免"永远显示生成中"
@@ -427,7 +449,111 @@ def running_proto_run(proto_id):
         except Exception:
             pass
         return None
-    return {'action': rec.get('action') or '', 'elapsed_sec': max(0, elapsed)}
+    return {'action': rec.get('action') or '', 'elapsed_sec': max(0, elapsed),
+            'boot': rec.get('boot') or '', 'host': rec.get('host') or '',
+            'pid': rec.get('pid')}
+
+
+# ---------------- 存活判定与遗留锁清理（进程/容器重启后） ----------------
+
+def _pid_alive(pid):
+    """同机进程存活探测。容器内 pid 即容器命名空间内的 pid，行为一致。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:          # 进程存在但不属于本用户
+        return True
+    except Exception:
+        return True
+    return True
+
+
+def is_run_alive(rec):
+    """这条锁的持有者是否**仍然活着**（决定"有锁"能不能当作"任务在跑"的证据）。
+
+    三层判断，从强到弱：
+      ① ``boot`` 与本进程相同 → 就是本进程加的，必然活着；
+      ② 同机（``host`` 相同）→ 用 ``os.kill(pid, 0)`` 真实探测：
+         容器里跑 runserver，运维脚本/别的 shell 也可能加锁，这一步能区分"活进程"与"死进程遗留"；
+      ③ 异机（多副本/多机）→ 探测不到，只承认"不确定"，返回 False（交给心跳判据兜底）。
+    """
+    if not rec:
+        return False
+    if (rec.get('boot') or '') == BOOT_ID:
+        return True
+    host = rec.get('host') or ''
+    if host and host == _HOST:
+        return _pid_alive(rec.get('pid'))
+    return False
+
+
+def _should_purge(rec):
+    """该条锁是否确定是"死掉的执行者遗留"、可以安全删除。
+
+    - 本进程的锁：绝不删；
+    - 无 ``host`` 的旧格式记录：一定是本次部署前的进程写的（新代码必带 host），删；
+    - 同机：pid 不存活才删；
+    - 异机：无法探测，保守不删（由 6 小时 ``PAGE_RUN_STALE_SECONDS`` 兜底）。
+    """
+    if (rec.get('boot') or '') == BOOT_ID:
+        return False
+    host = rec.get('host') or ''
+    if not host:
+        return True
+    if host != _HOST:
+        return False
+    return not _pid_alive(rec.get('pid'))
+
+
+def purge_dead_runs(proto_id):
+    """清理**持有者已死**的运行锁，返回删除条数。
+
+    调用时机：``_recover_stale_designing`` 已判定任务死亡（无活锁 + 心跳停）之后。
+    不清理的话，``_acquire_page_runs`` 会一直 409，把用户挡到 6 小时兜底。
+    """
+    proto_pk = _norm_int(proto_id)
+    if proto_pk is None:
+        return 0
+    client = get_client()
+    if client is None:
+        # 进程内锁表随进程退出即消失，不存在遗留锁
+        return 0
+    deleted = 0
+    for key in (_PAGE_RUN_KEY % proto_pk, _PROTO_RUN_KEY):
+        try:
+            data = client.hgetall(key) or {}
+        except Exception as e:
+            _degrade(e)
+            return deleted
+        dead = []
+        for field, raw in data.items():
+            if key == _PROTO_RUN_KEY and field != str(proto_pk):
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                dead.append(field)
+                continue
+            if _should_purge(rec):
+                dead.append(field)
+        if not dead:
+            continue
+        try:
+            deleted += client.hdel(key, *dead)
+        except Exception as e:
+            _degrade(e)
+            return deleted
+    if deleted:
+        logger.warning('[runlock] proto %s 清理了 %d 条已死执行者的运行锁', proto_pk, deleted)
+    return deleted
+
 
 
 # ---------------- 任务级写锁（跨进程 + 可重入） ----------------
