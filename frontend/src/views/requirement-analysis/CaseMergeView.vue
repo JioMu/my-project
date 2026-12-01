@@ -21,6 +21,13 @@
         <el-option label="全部模块" value="" />
         <el-option v-for="m in moduleList" :key="m" :label="m" :value="m" />
       </el-select>
+      <!-- 按来源画布筛选：同一父模块下多张画布的产物模块名相同，只能靠画布区分。
+           放在模块之后，形成「文件夹 → 模块 → 画布」的层级收敛关系。 -->
+      <el-select v-model="pageFilter" placeholder="按画布筛选" clearable size="small" style="width: 220px">
+        <el-option label="全部画布" value="" />
+        <el-option v-for="p in pages" :key="p.id"
+          :label="`P${p.page_no} ${p.page_name || ''}`" :value="p.id" />
+      </el-select>
       <el-select v-model="priorityFilter" placeholder="按优先级筛选" clearable size="small" style="width: 140px">
         <el-option label="全部优先级" value="" />
         <el-option label="P0" value="P0" />
@@ -419,6 +426,10 @@ export default {
       adopting: false,
       adoptingAll: false,
       folderFilter: '',
+      // 按来源画布筛选（2026-11-30）：单画布模式收敛后，同一父模块下的多张画布
+      // （如「分享角色码」下的 P1/P2/P3）产物模块名完全相同，按模块筛选无法区分，
+      // 只能靠来源画布定位。
+      pageFilter: '',
       moduleFilter: '',
       priorityFilter: '',
       keywordFilter: '',
@@ -505,9 +516,14 @@ export default {
       }
       return out
     },
+    /** 按画布收敛后的用例集：选中画布时，「按模块筛选」只列该画布的模块（层级：文件夹→模块→画布） */
+    pageScopedCases() {
+      if (!this.pageFilter) return this.allCases
+      return this.allCases.filter(c => String(c.sourcePageId) === String(this.pageFilter))
+    },
     moduleList() {
       const set = new Set()
-      for (const c of this.allCases) {
+      for (const c of this.pageScopedCases) {
         if (c.module) set.add(c.module)
       }
       return Array.from(set).sort()
@@ -520,6 +536,9 @@ export default {
     filteredCases() {
       return this.allCases.filter(c => {
         if (this.folderFilter && c.sourceFolder !== this.folderFilter) return false
+        // normalizeCase 里的画布 id 字段是 sourcePageId（不是 pageId），且需按字符串比较，
+        // 否则 undefined !== 数字 恒成立 → 一选画布就 0 条（2026-11-30 踩过）
+        if (this.pageFilter && String(c.sourcePageId) !== String(this.pageFilter)) return false
         if (this.moduleFilter && c.module !== this.moduleFilter) return false
         if (this.priorityFilter && c.priority !== this.priorityFilter) return false
         if (this.keywordFilter && !c.title.toLowerCase().includes(this.keywordFilter.toLowerCase())) return false
@@ -529,18 +548,21 @@ export default {
     filteredSmoke() {
       return this.allSmoke.filter(c => {
         if (this.folderFilter && c.sourceFolder !== this.folderFilter) return false
+        if (this.pageFilter && String(c.sourcePageId) !== String(this.pageFilter)) return false
         if (this.moduleFilter && c.module !== this.moduleFilter) return false
         return true
       })
     },
     /** 已采纳（已入库）的用例默认隐藏，避免重复采纳；勾选「显示已采纳」后仍可查看 */
     displayCases() {
+      // 指定了来源画布时不再隐藏已采纳行：用户已明确要看这一张画布的产物，
+      // 否则"选 P3 → 仍然 0 条"会让人以为画布没有用例（2026-11-30 实际发生过）。
       return this.filteredCases.filter(
-        c => this.showAdopted || !this.adoptedKeys[c._key])
+        c => this.showAdopted || this.pageFilter || !this.adoptedKeys[c._key])
     },
     displaySmoke() {
       return this.filteredSmoke.filter(
-        c => this.showAdopted || !this.adoptedKeys[c._key])
+        c => this.showAdopted || this.pageFilter || !this.adoptedKeys[c._key])
     },
     adoptedCount() {
       // 仅统计当前普通用例中已采纳（已入库）的数量，排除冒烟用例 key
@@ -556,6 +578,14 @@ export default {
     },
     currentKey() {
       return this.current ? this.current._key : ''
+    },
+  },
+  watch: {
+    // 切换画布后，原模块筛选值若不在该画布的模块列表里就清空，避免层级收敛后筛出 0 条
+    pageFilter() {
+      if (this.moduleFilter && !this.moduleList.includes(this.moduleFilter)) {
+        this.moduleFilter = ''
+      }
     },
   },
   mounted() {
