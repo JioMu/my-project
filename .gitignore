@@ -68,6 +68,7 @@ docker_*.log
 check_proj.txt
 tmp_*.json
 tmp_*.txt
+tmp_*.ps1
 test_fm.json
 _cmp_*
 _ws_db*.py
